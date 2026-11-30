@@ -287,15 +287,28 @@ Here `loxilb-ingress-x7k2p` serves the current spec, and `loxilb-ingress-m4q9z` 
 * A path whose backend can't be resolved yet is left out, and the other paths of the Ingress stay installed. The Ingress is reconciled again every 5 seconds until all of its paths are installed.
 * A loxilb-ingress Pod becomes Ready once its loxilb answers and every loxilb Ingress that existed when the controller started has been reconciled once. An Ingress that fails counts once it has been tried, so it doesn't keep Pods NotReady. The check is served at `:8081/readyz` and used by the `readinessProbe` in [manifests/loxilb-ingress-deploy.yml](manifests/loxilb-ingress-deploy.yml).
 * When the Pods behind a backend Service change, the Ingresses that use the Service are reconciled right away. Every Ingress is also reconciled every 30 seconds.
+* When loxilb doesn't take the rules of an Ingress, the Ingress gets a `RulesNotInstalled` Warning event with the error, and it is tried again.
+
+## Path types
+
+| `pathType` | Requests the path gets |
+|---|---|
+| `Exact` | Those for the path as it is written. `/app` doesn't get `/app/`. |
+| `Prefix` | Those for the path and for everything below it: `/app` gets `/app`, `/app/` and `/app/page`, not `/application`. A `/` at the end makes no difference: `/app/` is the same path as `/app`. |
+| `ImplementationSpecific` | The same as `Prefix`. The path is taken as it is written: regular expressions and wildcards aren't supported. Without a path it gets every request. |
+
+A host and path has one backend, whatever the path type: `Exact` `/app` and `Prefix` `/app` can't go to two backends. See the next section for which of them gets the path.
 
 ## Ingresses with the same host and path
 
-loxilb has one rule per port, host, path and path type. A Pod puts the HTTP rules of every Ingress on port 80 and the HTTPS rules on port 443, so two Ingresses with the same host, path and path type on a port ask for the same rule. The rule goes to the oldest of them (by creation time, then namespace and name).
+loxilb sends the requests for a host and path on a port to one backend, and the path type doesn't change that. A Pod puts the HTTP rules of every Ingress on port 80 and the HTTPS rules on port 443, so two Ingresses with the same host and path on a port ask for the same thing. The path goes to the oldest of them (by creation time, then namespace and name).
 
 * The other Ingress leaves that path out and installs its other paths. It gets a `PathConflict` Warning event that names the Ingress serving the path, and it isn't reported as programmed.
-* When the Ingress that has the rule is deleted or no longer asks for the path, the next oldest gets the rule right away.
+* When the Ingress that has the path is deleted or no longer asks for it, the next oldest gets it right away. If the two ask for the path with different path types, this can take up to 5 seconds.
 * The oldest Ingress keeps the path also while its backend isn't ready. The path then isn't served.
-* The same path with another path type, or on the other port (one Ingress with TLS for the host and one without), is another rule.
+* The same path with another path type is the same path: `Exact` `/app` in one Ingress and `Prefix` `/app` or `/app/` in another conflict. `Exact` `/app/` is another path.
+* The same path on the other port (one Ingress with TLS for the host and one without) is another rule.
+* An Ingress that lists a host and path more than once gets one rule for it: a `Prefix` path rather than an `Exact` one, because the `Prefix` path gets the requests of the `Exact` path as well, and otherwise the path listed first. A path left out that names another backend gets a `PathConflict` Warning event that tells which path is used. The Ingress is still reported as programmed.
 * Ingresses are told apart by port, host and path only. Ingresses that kube-loxilb makes for different Gateways share the Pod's two ports, so they conflict in the same way.
 
 ## Inactivity timeout

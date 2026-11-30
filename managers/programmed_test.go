@@ -3,6 +3,7 @@ package managers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -31,6 +32,12 @@ type fakeLoxilb struct {
 	failing bool
 	// ruleCreates counts the rules created so far.
 	ruleCreates int
+	// refusing makes loxilb refuse every rule, as it does one it can't take.
+	refusing bool
+	// served holds the endpoints loxilb sends the requests of an address, port, host and path
+	// to. Like loxilb, it keeps them without the path type: a rule installed for a path that has
+	// endpoints replaces them, and removing a rule removes them, also for another rule of the path.
+	served map[string][]string
 
 	// certDir is where SNI certificates are read from when they are registered.
 	certDir string
@@ -84,6 +91,17 @@ func (f *fakeLoxilb) serve(w http.ResponseWriter, req *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		// loxilb takes these path match modes only.
+		switch model.Service.PathMatchMode {
+		case "", "disabled", loxiapi.PathMatchModePrefix, loxiapi.PathMatchModeExact:
+		default:
+			http.Error(w, `{"code":422,"message":"path_match_mode in body should be one of [disabled prefix exact]"}`, http.StatusUnprocessableEntity)
+			return
+		}
+		if f.refusing {
+			http.Error(w, `{"code":422,"message":"refused"}`, http.StatusUnprocessableEntity)
+			return
+		}
 		// loxilb has one rule per address, port, protocol, host, path and path type. A rule
 		// posted for one that exists replaces it, whatever its name.
 		replaced := false
@@ -97,6 +115,10 @@ func (f *fakeLoxilb) serve(w http.ResponseWriter, req *http.Request) {
 		if !replaced {
 			f.rules = append(f.rules, model)
 		}
+		if f.served == nil {
+			f.served = map[string][]string{}
+		}
+		f.served[servedKey(model.Service)] = epStrings(model.Endpoints)
 		f.ruleCreates++
 	case req.Method == http.MethodDelete && strings.HasPrefix(req.URL.Path, base+"/name/"):
 		name := strings.TrimPrefix(req.URL.Path, base+"/name/")
@@ -104,6 +126,8 @@ func (f *fakeLoxilb) serve(w http.ResponseWriter, req *http.Request) {
 		for _, rule := range f.rules {
 			if rule.Service.Name != name {
 				kept = append(kept, rule)
+			} else {
+				delete(f.served, servedKey(rule.Service))
 			}
 		}
 		f.rules = kept
@@ -117,6 +141,23 @@ func (f *fakeLoxilb) serve(w http.ResponseWriter, req *http.Request) {
 func sameRuleKey(a, b loxiapi.LoadBalancerService) bool {
 	return a.ExternalIP == b.ExternalIP && a.Port == b.Port && a.Protocol == b.Protocol &&
 		a.Host == b.Host && a.PathPrefix == b.PathPrefix && a.PathMatchMode == b.PathMatchMode
+}
+
+func servedKey(s loxiapi.LoadBalancerService) string {
+	return fmt.Sprintf("%s|%d|%s|%s", s.ExternalIP, s.Port, s.Host, s.PathPrefix)
+}
+
+// unservedRules returns the rules whose requests loxilb doesn't send to the rule's endpoints.
+func (f *fakeLoxilb) unservedRules() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := []string{}
+	for _, rule := range f.rules {
+		if strings.Join(f.served[servedKey(rule.Service)], ",") != strings.Join(epStrings(rule.Endpoints), ",") {
+			out = append(out, rule.Service.Name+" "+rule.Service.PathPrefix)
+		}
+	}
+	return out
 }
 
 // serveSNI registers or removes an SNI certificate the way loxilb does. It returns the result

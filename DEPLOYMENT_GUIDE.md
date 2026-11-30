@@ -511,6 +511,8 @@ paths:
 - `/app/page` → Match ✓
 - `/application` → No match ✗
 
+A `/` at the end of the path makes no difference: `path: /app/` is the same as `path: /app`.
+
 #### Exact
 
 ```yaml
@@ -533,16 +535,20 @@ paths:
 
 ```yaml
 paths:
-- path: /.*
+- path: /app
   pathType: ImplementationSpecific
   backend:
     service:
-      name: catch-all-service
+      name: app-service
       port:
         number: 80
 ```
 
-Behavior may vary depending on implementation.
+Matched like `Prefix`. The path is taken as it is written: regular expressions and wildcards such as `/.*` aren't supported. Without a `path` it matches every request.
+
+#### One backend per host and path
+
+A host and path has one backend, whatever the path type: `Exact` `/app` and `Prefix` `/app` can't go to two backends. When an Ingress lists a host and path more than once, a `Prefix` path is used rather than an `Exact` one, and otherwise the first one listed; between Ingresses, the oldest Ingress gets the path. A path left out for another backend gets a `PathConflict` Warning event. See the README for details.
 
 ---
 

@@ -511,6 +511,8 @@ paths:
 - `/app/page` → 매칭 ✓
 - `/application` → 매칭 ✗
 
+path 끝의 `/`는 차이를 만들지 않습니다. `path: /app/`은 `path: /app`과 같습니다.
+
 #### Exact
 
 ```yaml
@@ -533,16 +535,20 @@ paths:
 
 ```yaml
 paths:
-- path: /.*
+- path: /app
   pathType: ImplementationSpecific
   backend:
     service:
-      name: catch-all-service
+      name: app-service
       port:
         number: 80
 ```
 
-구현체에 따라 동작이 다를 수 있습니다.
+`Prefix`와 같게 매칭합니다. path는 적힌 그대로 씁니다. `/.*` 같은 정규식과 와일드카드는 지원하지 않습니다. `path`가 없으면 모든 요청에 매칭됩니다.
+
+#### host와 path마다 백엔드는 하나
+
+한 host의 한 path는 PathType과 관계없이 백엔드를 하나만 가집니다. `Exact` `/app`과 `Prefix` `/app`을 서로 다른 백엔드로 보낼 수 없습니다. 한 Ingress가 같은 host와 path를 두 번 이상 적으면 `Exact`보다 `Prefix` path를 쓰고, 그 밖에는 먼저 적힌 것을 씁니다. Ingress 사이에서는 가장 먼저 만들어진 Ingress가 그 path를 가집니다. 다른 백엔드 때문에 빠진 path에는 `PathConflict` Warning 이벤트가 남습니다. 자세한 내용은 README 참고
 
 ---
 
