@@ -62,6 +62,10 @@ const (
 	// maxInactiveTimeout is the longest inactivity timeout loxilb accepts.
 	maxInactiveTimeout = 24 * 60 * 60
 
+	// rulesNotInstalledReason is the reason of the Warning event of an Ingress whose rules loxilb
+	// didn't take.
+	rulesNotInstalledReason = "RulesNotInstalled"
+
 	// mTLS Frontend annotations
 	mtlsFrontendModeAnnotation      = "loxilb.io/mtls-frontend-mode"
 	mtlsFrontendSecretAnnotation    = "loxilb.io/mtls-frontend-secret"
@@ -160,6 +164,11 @@ func (r *LoxilbIngressReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			return ctrl.Result{}, ownersErr
 		}
 		models, skipped, err = r.createLoxiModelList(ctx, ingress, owners)
+
+		// A path whose former rule another Ingress hasn't removed yet waits for that (see pathowners.go).
+		var inUse []error
+		models, inUse = splitPathsInUse(currLBList.Item, buildManagedRuleNameSet(req.NamespacedName, ingress), models)
+		skipped = append(skipped, inUse...)
 	}
 
 	if err != nil {
@@ -175,11 +184,14 @@ func (r *LoxilbIngressReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err := r.syncRules(ctx, existingRules, models); err != nil {
 		r.clearProgrammedOrLog(ctx, ingress)
 		logger.Error(err, "failed to synchronize loxilb-ingress rules", "Ingress", req.NamespacedName)
+		if r.Recorder != nil {
+			r.Recorder.Eventf(ingress, corev1.EventTypeWarning, rulesNotInstalledReason, "failed to install the rules in loxilb: %v", err)
+		}
 		return ctrl.Result{}, err
 	}
 
-	// A path left out for an older Ingress isn't retried: the Ingress is reconciled again when
-	// that Ingress changes. Only backends that aren't ready yet are.
+	// A path left out for another path isn't retried: the Ingress is reconciled again when the
+	// Ingress that has the path changes. Only paths that wait for a backend or for a rule are.
 	conflicts, notReady := splitPathConflicts(skipped)
 	r.reportPathConflicts(ctx, ingress, conflicts)
 	retryAfter := resyncInterval
@@ -201,8 +213,9 @@ func (r *LoxilbIngressReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// Report after the status update: the patch changes the resourceVersion that the status
 	// update relies on. The report covers what was installed; skipped paths can't be served by any
 	// route until their backends are ready. A path that an older Ingress serves is different: it
-	// answers with another Ingress's backend, so the Ingress isn't reported.
-	if len(conflicts) > 0 {
+	// answers with another Ingress's backend, so the Ingress isn't reported. A path left out for
+	// another path of the Ingress answers with a backend of the Ingress itself.
+	if servedByAnotherIngress(conflicts) {
 		r.clearProgrammedOrLog(ctx, ingress)
 	} else if err := r.markProgrammed(ctx, ingress); err != nil {
 		logger.Error(err, "failed to report programmed generation", "Ingress", req.NamespacedName, "key", r.ProgrammedKey)
@@ -683,7 +696,7 @@ func (r *LoxilbIngressReconciler) createDirectLoxiLoadBalancerService(ns, name, 
 	return service
 }
 
-func (r *LoxilbIngressReconciler) createLoxiLoadBalancerService(ns, name, externalIP, epSelect string, security int32, host, path, pathType string, mtlsFrontend *loxiapi.MtlsFrontend, mtlsBackend *loxiapi.MtlsBackend) loxiapi.LoadBalancerService {
+func (r *LoxilbIngressReconciler) createLoxiLoadBalancerService(ns, name, externalIP, epSelect string, security int32, host, path string, matchMode loxiapi.PathMatchModeType, mtlsFrontend *loxiapi.MtlsFrontend, mtlsBackend *loxiapi.MtlsBackend) loxiapi.LoadBalancerService {
 	service := loxiapi.LoadBalancerService{
 		ExternalIP:      externalIP,
 		Protocol:        "tcp",
@@ -691,7 +704,7 @@ func (r *LoxilbIngressReconciler) createLoxiLoadBalancerService(ns, name, extern
 		Name:            fmt.Sprintf("%s_%s", ns, name),
 		Host:            host,
 		PathPrefix:      path,
-		PathMatchMode:   loxiapi.PathMatchModeType(strings.ToLower(pathType)),
+		PathMatchMode:   matchMode,
 		BackendProtocol: "http1",
 		Security:        security,
 		MtlsFrontend:    mtlsFrontend,
@@ -1088,10 +1101,11 @@ func (r *LoxilbIngressReconciler) createDirectLoxiModelList(ctx context.Context,
 	return models, skipped, nil
 }
 
-// createLoxiModelList builds one rule per Ingress path. A path whose backend can't be resolved yet
-// (no Service, no such port, or no endpoints) is left out and returned in skipped, so that one
-// failing backend doesn't take down the other paths. So is a path whose rule goes to another
-// Ingress according to owners (see pathowners.go); a nil owners leaves no path out for that.
+// createLoxiModelList builds one rule per host and path of the Ingress. A path whose backend can't
+// be resolved yet (no Service, no such port, or no endpoints) is left out and returned in skipped,
+// so that one failing backend doesn't take down the other paths. So is a path whose host and path
+// go to another backend: that of another path of the Ingress, or of another Ingress according to
+// owners (see pathowners.go). A nil owners leaves no path out for another Ingress.
 // err is set only for errors that affect the whole Ingress, such as invalid mTLS settings.
 func (r *LoxilbIngressReconciler) createLoxiModelList(ctx context.Context, ingress *netv1.Ingress, owners map[rulePath]types.NamespacedName) (models []loxiapi.LoadBalancerModel, skipped []error, err error) {
 	models = make([]loxiapi.LoadBalancerModel, 0)
@@ -1112,57 +1126,64 @@ func (r *LoxilbIngressReconciler) createLoxiModelList(ctx context.Context, ingre
 	}
 
 	timeout := inactiveTimeout(ctx, ingress)
-
+	listed := make([]listedPath, 0)
 	for _, rule := range ingress.Spec.Rules {
 		if rule.HTTP == nil {
 			continue
 		}
 
 		for _, path := range rule.HTTP.Paths {
-			if path.Backend.Service != nil {
-				name := path.Backend.Service.Name
-				ns := r.getBackendServiceNamespace(ingress, name)
-				security := int32(0)
-
-				// Determine security level based on TLS/mTLS configuration
-				if mtlsBackend != nil {
-					security = 2 // E2E HTTPS with backend mTLS
-				} else if mtlsFrontend != nil {
-					security = 1 // Frontend TLS with client cert verification
-				} else if r.checkTLSHost(rule.Host, ingress.Spec.TLS) {
-					security = 1 // Standard TLS from spec
-				}
-
-				lbName := ingress.Name
-				if security >= 1 {
-					lbName += "_https"
-				}
-
-				// Get pathType, default to "prefix" if not specified
-				pathType := "prefix"
-				if path.PathType != nil {
-					pathType = string(*path.PathType)
-				}
-
-				loxisvc := r.createLoxiLoadBalancerService(ingress.Namespace, lbName, r.LoxiClient.Host, selStr, security, rule.Host, path.Path, pathType, mtlsFrontend, mtlsBackend)
-				loxisvc.Timeout = timeout
-				if owner, taken := owners[rulePathOf(loxisvc)]; taken && owner != client.ObjectKeyFromObject(ingress) {
-					skipped = append(skipped, &pathConflictError{path: rulePathOf(loxisvc), owner: owner})
-					continue
-				}
-				loxiep, err := r.createLoxiLoadBalancerEndpointsForBackend(ctx, ns, path.Backend.Service)
-				if err != nil {
-					skipped = append(skipped, fmt.Errorf("path %s%s: %w", rule.Host, path.Path, err))
-					continue
-				}
-
-				model := loxiapi.LoadBalancerModel{
-					Service:   loxisvc,
-					Endpoints: loxiep,
-				}
-				models = append(models, model)
+			if path.Backend.Service == nil {
+				continue
 			}
+			security := int32(0)
+
+			// Determine security level based on TLS/mTLS configuration
+			if mtlsBackend != nil {
+				security = 2 // E2E HTTPS with backend mTLS
+			} else if mtlsFrontend != nil {
+				security = 1 // Frontend TLS with client cert verification
+			} else if r.checkTLSHost(rule.Host, ingress.Spec.TLS) {
+				security = 1 // Standard TLS from spec
+			}
+
+			lbName := ingress.Name
+			if security >= 1 {
+				lbName += "_https"
+			}
+
+			pathPrefix, matchMode := loxilbPath(path)
+			loxisvc := r.createLoxiLoadBalancerService(ingress.Namespace, lbName, r.LoxiClient.Host, selStr, security, rule.Host, pathPrefix, matchMode, mtlsFrontend, mtlsBackend)
+			loxisvc.Timeout = timeout
+			listed = append(listed, listedPath{host: rule.Host, path: path, service: loxisvc})
 		}
+	}
+
+	// A host and path gets one rule (see pathowners.go). The path that gets it keeps it also while
+	// its backend isn't ready.
+	self := client.ObjectKeyFromObject(ingress)
+	chosen := chosenPaths(listed)
+	for i, lp := range listed {
+		backend := lp.path.Backend.Service
+		asked := rulePathOf(lp.service)
+		if used := listed[chosen[asked]]; chosen[asked] != i {
+			// With the same backend the chosen path serves these requests as well.
+			if *backend != *used.path.Backend.Service {
+				skipped = append(skipped, &pathConflictError{path: asked, owner: self, used: used.String()})
+			}
+			continue
+		}
+		if owner, taken := owners[asked]; taken && owner != self {
+			skipped = append(skipped, &pathConflictError{path: asked, owner: owner})
+			continue
+		}
+		loxiep, err := r.createLoxiLoadBalancerEndpointsForBackend(ctx, r.getBackendServiceNamespace(ingress, backend.Name), backend)
+		if err != nil {
+			skipped = append(skipped, fmt.Errorf("path %s%s: %w", lp.host, lp.path.Path, err))
+			continue
+		}
+
+		models = append(models, loxiapi.LoadBalancerModel{Service: lp.service, Endpoints: loxiep})
 	}
 
 	return models, skipped, nil
