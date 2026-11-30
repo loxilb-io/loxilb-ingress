@@ -650,6 +650,45 @@ func TestPathWaitsForRuleWithAnotherPathTypeToBeRemoved(t *testing.T) {
 	assertRules(t, pod.loxilb, newRule)
 }
 
+// While a path waits, its requests still go to the backend of the Ingress that had it. So an
+// Ingress that gets such a path next to one it already serves isn't reported as programmed until
+// the path is installed as well.
+func TestIngressIsNotReportedWhileAPathWaits(t *testing.T) {
+	ctx := context.Background()
+	const onlyRule = "default_dup-new /only -> 10.2.0.1:9000"
+	older, newer := dupIngresses()
+	newer.Spec.Rules[0].HTTP.Paths[0] = withPath(newer, "/only", netv1.PathTypePrefix, "api")
+	pod, _ := newDupTestPod(t, older, newer)
+	reconcileOK(t, pod.r, "dup-old")
+	reconcileOK(t, pod.r, "dup-new")
+	assertRules(t, pod.loxilb, onlyRule, oldRule)
+	assertMark(t, ingressNamed(t, pod.r.Client, "dup-new"), pod.markKey, "1")
+
+	// The path moves: the older Ingress goes away and the newer one asks for "/" as an Exact path.
+	// The newer one is reconciled first, while the rule of the older one is still there.
+	deleteIngress(t, pod.r.Client, "dup-old")
+	changed := ingressNamed(t, pod.r.Client, "dup-new")
+	changed.Spec.Rules[0].HTTP.Paths = append(changed.Spec.Rules[0].HTTP.Paths, withPath(changed, "/", netv1.PathTypeExact, "api"))
+	changed.Generation = 2
+	if err := pod.r.Client.Update(ctx, changed); err != nil {
+		t.Fatal(err)
+	}
+	res, err := pod.r.Reconcile(ctx, reqFor("dup-new"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.RequeueAfter != backendRetryInterval {
+		t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, backendRetryInterval)
+	}
+	assertRules(t, pod.loxilb, onlyRule, oldRule)
+	assertMark(t, ingressNamed(t, pod.r.Client, "dup-new"), pod.markKey, "")
+
+	reconcileOK(t, pod.r, "dup-old")
+	reconcileOK(t, pod.r, "dup-new")
+	assertRules(t, pod.loxilb, newRule, onlyRule)
+	assertMark(t, ingressNamed(t, pod.r.Client, "dup-new"), pod.markKey, "2")
+}
+
 // An Ingress doesn't wait for its own rule: the rules of the Ingress are removed before they are
 // installed with the other path type.
 func TestIngressChangesPathTypeWithoutWaiting(t *testing.T) {
