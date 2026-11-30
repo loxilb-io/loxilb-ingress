@@ -20,11 +20,11 @@ package managers
 //
 // A Pod puts the HTTP rules of every Ingress on port 80 and the HTTPS rules on port 443, and loxilb
 // keeps the endpoints of a port by host and path. The path type isn't part of that: an Exact and a
-// Prefix rule for the same host and path share the endpoints of the one installed last, and
-// removing either leaves the other without any. A rule installed again replaces the one that
-// exists. So two Ingresses with the same host and path took the path from each other on every
-// reconcile, and an Ingress that listed a path twice kept only one of the two rules and installed
-// its rules again on every reconcile.
+// Prefix rule for the same host and path share the endpoints and the match mode of the one
+// installed last, and removing either leaves the other without any. A rule installed again
+// replaces the one that exists. So two Ingresses with the same host and path took the path from
+// each other on every reconcile, and an Ingress that listed a path twice kept only one of the two
+// rules and installed its rules again on every reconcile.
 //
 // So a host and path on a port goes to one backend: that of the oldest Ingress that asks for it.
 // Within an Ingress it goes to a Prefix path rather than an Exact one, and otherwise to the path
@@ -103,7 +103,8 @@ func (lp listedPath) String() string {
 // chosenPaths returns, for every host and path the paths of an Ingress ask for, the index of the
 // path that gets it. A path matched as a prefix gets it rather than an exact one: it gets the
 // requests of the exact path as well, so no request of the Ingress is left without a backend, and
-// it is what loxilb served when it was given both. Otherwise the path listed first gets it.
+// it is what was served before, when both rules were sent and the prefix one last. Otherwise the
+// path listed first gets it.
 func chosenPaths(listed []listedPath) map[rulePath]int {
 	chosen := make(map[rulePath]int)
 	for i, lp := range listed {
@@ -250,7 +251,8 @@ func (e *pathInUseError) Error() string {
 // An Ingress that has just got a host and path may find the rule of the Ingress that had it before
 // still there. With the same path type its rule replaces that one. With the other path type both
 // rules stand, and when the other Ingress removes its own, the endpoints of the path go with it
-// while the rule of this Ingress still looks installed. So the path waits until that rule is gone.
+// while the rule of this Ingress still looks installed. So the path waits until that rule is gone,
+// and the Ingress isn't reported as programmed meanwhile.
 func splitPathsInUse(installed []loxiapi.LoadBalancerModel, own map[string]struct{}, models []loxiapi.LoadBalancerModel) (ready []loxiapi.LoadBalancerModel, waiting []error) {
 	ready = make([]loxiapi.LoadBalancerModel, 0, len(models))
 	for _, model := range models {

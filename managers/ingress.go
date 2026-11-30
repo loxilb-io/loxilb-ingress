@@ -153,7 +153,7 @@ func (r *LoxilbIngressReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	// when ingress is added, install rule to loxilb-ingress
 	var models []loxiapi.LoadBalancerModel
-	var skipped []error
+	var skipped, inUse []error
 	if _, isok := ingress.Annotations["loxilb.io/direct-loadbalance-service"]; isok {
 		models, skipped, err = r.createDirectLoxiModelList(ctx, ingress)
 	} else {
@@ -166,7 +166,6 @@ func (r *LoxilbIngressReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		models, skipped, err = r.createLoxiModelList(ctx, ingress, owners)
 
 		// A path whose former rule another Ingress hasn't removed yet waits for that (see pathowners.go).
-		var inUse []error
 		models, inUse = splitPathsInUse(currLBList.Item, buildManagedRuleNameSet(req.NamespacedName, ingress), models)
 		skipped = append(skipped, inUse...)
 	}
@@ -213,9 +212,11 @@ func (r *LoxilbIngressReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// Report after the status update: the patch changes the resourceVersion that the status
 	// update relies on. The report covers what was installed; skipped paths can't be served by any
 	// route until their backends are ready. A path that an older Ingress serves is different: it
-	// answers with another Ingress's backend, so the Ingress isn't reported. A path left out for
-	// another path of the Ingress answers with a backend of the Ingress itself.
-	if servedByAnotherIngress(conflicts) {
+	// answers with another Ingress's backend, so the Ingress isn't reported. The same goes for a
+	// path that waits for the rule of the Ingress that had it before: until that rule is removed,
+	// the path answers with that Ingress's backend. A path left out for another path of the
+	// Ingress answers with a backend of the Ingress itself.
+	if servedByAnotherIngress(conflicts) || len(inUse) > 0 {
 		r.clearProgrammedOrLog(ctx, ingress)
 	} else if err := r.markProgrammed(ctx, ingress); err != nil {
 		logger.Error(err, "failed to report programmed generation", "Ingress", req.NamespacedName, "key", r.ProgrammedKey)
