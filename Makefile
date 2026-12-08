@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := build
 bin=loxilb-ingress
 TAG?=latest
-LOXILB_IMG?=ghcr.io/loxilb-io/loxilb-inference-gateway:v0.9.9.2
+LOXILB_IMG?=ghcr.io/loxilb-io/loxilb-inference-gateway:v0.9.9.2-28-g9d369d9d
 
 build:
 	@mkdir -p ./bin
