@@ -3,6 +3,7 @@ package managers
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,10 +46,6 @@ func newMtlsTestReconciler(t *testing.T, objs ...client.Object) (*LoxilbIngressR
 // mtlsDir is the directory that holds the mTLS files of the Ingress.
 func mtlsDir(certDir, ingress string) string {
 	return filepath.Join(certDir, "client", testNs, ingress)
-}
-
-func frontendCAPath(certDir string) string {
-	return filepath.Join(mtlsDir(certDir, "web"), "frontend", "client-ca.crt")
 }
 
 func backendFile(certDir, name string) string {
@@ -99,8 +96,9 @@ const (
 )
 
 func TestMtlsFrontendConfig(t *testing.T) {
-	ca, _ := testKeyPair(t, "client-ca")
+	ca, caKey := testKeyPair(t, "client-ca")
 	serverCert, _ := testKeyPair(t, "server")
+	bundle := append(append([]byte{}, ca...), serverCert...)
 
 	required := func(extra map[string]string) map[string]string {
 		a := map[string]string{
@@ -144,7 +142,40 @@ func TestMtlsFrontendConfig(t *testing.T) {
 			secret:      opaqueSecret(frontendSecretName, map[string][]byte{"client-ca.crt": {}}),
 			wantErr:     "does not contain 'client-ca.crt' or 'server.crt'",
 		},
+		{
+			name:        "CA that isn't PEM",
+			annotations: required(nil),
+			secret:      opaqueSecret(frontendSecretName, map[string][]byte{"client-ca.crt": []byte("not a certificate")}),
+			wantErr:     "client CA must hold PEM certificates only",
+		},
+		{
+			name:        "key instead of a CA",
+			annotations: required(nil),
+			secret:      opaqueSecret(frontendSecretName, map[string][]byte{"client-ca.crt": caKey}),
+			wantErr:     "client CA must hold PEM certificates only",
+		},
+		{
+			name:        "text after the CA",
+			annotations: required(nil),
+			secret:      opaqueSecret(frontendSecretName, map[string][]byte{"client-ca.crt": append(append([]byte{}, ca...), "trailing text\n"...)}),
+			wantErr:     "client CA must hold PEM certificates only",
+		},
+		{
+			name:        "certificate PEM that doesn't parse",
+			annotations: required(nil),
+			secret: opaqueSecret(frontendSecretName, map[string][]byte{
+				"client-ca.crt": []byte("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"),
+			}),
+			wantErr: "client CA holds an invalid certificate",
+		},
 		{name: "required", annotations: required(nil), secret: caSecret, wantMode: "required", wantCA: ca},
+		{
+			name:        "CA bundle",
+			annotations: required(nil),
+			secret:      opaqueSecret(frontendSecretName, map[string][]byte{"client-ca.crt": bundle}),
+			wantMode:    "required",
+			wantCA:      bundle,
+		},
 		{
 			name:        "optional",
 			annotations: map[string]string{mtlsFrontendModeAnnotation: "optional", mtlsFrontendSecretAnnotation: frontendSecretName},
@@ -236,14 +267,14 @@ func TestMtlsFrontendConfig(t *testing.T) {
 			if got.ClientCertMode == nil || *got.ClientCertMode != tt.wantMode {
 				t.Errorf("client_cert_mode = %v, want %q", got.ClientCertMode, tt.wantMode)
 			}
-			// loxilb reads the CA from the file; the data field stays empty.
-			if got.ClientCaPath != frontendCAPath(dir) {
-				t.Errorf("client_ca_path = %q, want %q", got.ClientCaPath, frontendCAPath(dir))
+			// The CA goes in the rule; no file is written for it.
+			if want := base64.StdEncoding.EncodeToString(tt.wantCA); got.ClientCaCertData != want {
+				t.Errorf("client_ca_cert_data = %q, want %q", got.ClientCaCertData, want)
 			}
-			if got.ClientCaCertData != "" {
-				t.Errorf("client_ca_cert_data is set, want only the path")
+			if got.ClientCaPath != "" {
+				t.Errorf("client_ca_path = %q, want none", got.ClientCaPath)
 			}
-			assertFile(t, got.ClientCaPath, tt.wantCA, 0o644)
+			assertNoPath(t, mtlsDir(dir, "web"))
 			if !boolPtrEqual(got.RequireClientCn, tt.wantCN) {
 				t.Errorf("require_client_cn = %v, want %v", got.RequireClientCn, tt.wantCN)
 			}
@@ -404,16 +435,19 @@ func TestMtlsFrontendChanged(t *testing.T) {
 	base := func() *loxiapi.MtlsFrontend {
 		mode := "required"
 		return &loxiapi.MtlsFrontend{
-			ClientCertMode:  &mode,
-			ClientCaPath:    "/opt/loxilb/cert/client/default/web/frontend/client-ca.crt",
-			RequireClientCn: boolPtr(true),
-			ClientCnPattern: "*.corp.example.com",
+			ClientCertMode:   &mode,
+			ClientCaCertData: "Y2EtMQ==",
+			RequireClientCn:  boolPtr(true),
+			ClientCnPattern:  "*.corp.example.com",
 		}
 	}
 	with := func(change func(*loxiapi.MtlsFrontend)) *loxiapi.MtlsFrontend {
 		m := base()
 		change(m)
 		return m
+	}
+	noCN := func(requireCn *bool) *loxiapi.MtlsFrontend {
+		return with(func(m *loxiapi.MtlsFrontend) { m.RequireClientCn = requireCn; m.ClientCnPattern = "" })
 	}
 
 	tests := []struct {
@@ -427,9 +461,17 @@ func TestMtlsFrontendChanged(t *testing.T) {
 		{"same", base(), base(), false},
 		{"mode", base(), with(func(m *loxiapi.MtlsFrontend) { m.ClientCertMode = strPtr("optional") }), true},
 		{"mode unset", base(), with(func(m *loxiapi.MtlsFrontend) { m.ClientCertMode = nil }), true},
-		{"CA path", base(), with(func(m *loxiapi.MtlsFrontend) { m.ClientCaPath = "/other/client-ca.crt" }), true},
+		{"CA data", base(), with(func(m *loxiapi.MtlsFrontend) { m.ClientCaCertData = "Y2EtMg==" }), true},
+		// A rule installed by an earlier build named a file of ours.
+		{"CA path of an earlier build", with(func(m *loxiapi.MtlsFrontend) {
+			m.ClientCaPath = "/opt/loxilb/cert/client/default/web/frontend/client-ca.crt"
+			m.ClientCaCertData = ""
+		}), base(), true},
 		{"CN check off", base(), with(func(m *loxiapi.MtlsFrontend) { m.RequireClientCn = boolPtr(false) }), true},
 		{"CN check unset", base(), with(func(m *loxiapi.MtlsFrontend) { m.RequireClientCn = nil }), true},
+		// loxilb lists the flag as false when it wasn't sent.
+		{"CN check listed false, sent unset", noCN(boolPtr(false)), noCN(nil), false},
+		{"CN check listed true, sent unset", noCN(boolPtr(true)), noCN(nil), true},
 		{"CN pattern", base(), with(func(m *loxiapi.MtlsFrontend) { m.ClientCnPattern = "*.example.com" }), true},
 	}
 
@@ -587,8 +629,12 @@ func TestMtlsRule(t *testing.T) {
 			if (rule.MtlsFrontend != nil) != tt.wantFrontend {
 				t.Errorf("mtls_frontend = %+v, want set: %v", rule.MtlsFrontend, tt.wantFrontend)
 			}
-			if rule.MtlsFrontend != nil && rule.MtlsFrontend.ClientCaPath != frontendCAPath(pod.loxilb.certDir) {
-				t.Errorf("client_ca_path = %q, want %q", rule.MtlsFrontend.ClientCaPath, frontendCAPath(pod.loxilb.certDir))
+			if rule.MtlsFrontend != nil {
+				want := base64.StdEncoding.EncodeToString(secretData(t, pod.r.Client, frontendSecretName, "client-ca.crt"))
+				if rule.MtlsFrontend.ClientCaCertData != want || rule.MtlsFrontend.ClientCaPath != "" {
+					t.Errorf("client CA in the rule: data %q path %q, want the Secret's CA and no path",
+						rule.MtlsFrontend.ClientCaCertData, rule.MtlsFrontend.ClientCaPath)
+				}
 			}
 			if (rule.MtlsBackend != nil) != tt.wantBackend {
 				t.Errorf("mtls_backend = %+v, want set: %v", rule.MtlsBackend, tt.wantBackend)
@@ -674,39 +720,89 @@ func TestMtlsMissingSecretRemovesRules(t *testing.T) {
 	assertMark(t, getIngress(t, c), pod.markKey, "")
 }
 
-func TestMtlsSecretUpdateRewritesFiles(t *testing.T) {
-	ctx := context.Background()
-	pod := newTLSTestPod(t, append(mtlsSecrets(t), mtlsIngress(merged(frontendRequired, backendVerify)))...)
+func updateSecret(t *testing.T, c client.Client, name string, data map[string][]byte) {
+	t.Helper()
+	secret := &corev1.Secret{}
+	if err := c.Get(context.Background(), reqFor(name).NamespacedName, secret); err != nil {
+		t.Fatal(err)
+	}
+	secret.Data = data
+	if err := c.Update(context.Background(), secret); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func secretData(t *testing.T, c client.Client, name, key string) []byte {
+	t.Helper()
+	secret := &corev1.Secret{}
+	if err := c.Get(context.Background(), reqFor(name).NamespacedName, secret); err != nil {
+		t.Fatal(err)
+	}
+	return secret.Data[key]
+}
+
+// A new client CA in the Secret has the rule installed again with it, once.
+func TestMtlsClientCAUpdateReinstallsRule(t *testing.T) {
+	pod := newTLSTestPod(t, append(mtlsSecrets(t), mtlsIngress(merged(frontendRequired)))...)
 	c := pod.r.Client
+
+	reconcileOK(t, pod.r, "web")
+	reconcileOK(t, pod.r, "web")
+	if got := ruleCreates(pod.loxilb); got != 1 {
+		t.Fatalf("rule was created %d times, want once", got)
+	}
+
+	newCA, _ := testKeyPair(t, "client-ca-2")
+	updateSecret(t, c, frontendSecretName, map[string][]byte{"client-ca.crt": newCA})
+
+	reconcileOK(t, pod.r, "web")
+	if got, want := installedRule(t, pod.loxilb).MtlsFrontend.ClientCaCertData, base64.StdEncoding.EncodeToString(newCA); got != want {
+		t.Fatalf("client_ca_cert_data = %q, want the new CA %q", got, want)
+	}
+	if got := ruleCreates(pod.loxilb); got != 2 {
+		t.Fatalf("rule was created %d times, want twice", got)
+	}
+
+	reconcileOK(t, pod.r, "web")
+	if got := ruleCreates(pod.loxilb); got != 2 {
+		t.Fatalf("rule was created %d times after the update was installed, want twice", got)
+	}
+}
+
+// A CA loxilb would refuse takes the Ingress's rules down, as a missing Secret does, instead of
+// leaving them with the CA they had.
+func TestMtlsInvalidClientCARemovesRules(t *testing.T) {
+	ctx := context.Background()
+	pod := newTLSTestPod(t, append(mtlsSecrets(t), mtlsIngress(merged(frontendRequired)))...)
+	c := pod.r.Client
+
+	reconcileOK(t, pod.r, "web")
+	updateSecret(t, c, frontendSecretName, map[string][]byte{"client-ca.crt": []byte("not a certificate")})
+
+	_, err := pod.r.Reconcile(ctx, webReq)
+	assertErrorContains(t, err, "client CA must hold PEM certificates only")
+	if got := ruleCount(pod.loxilb); got != 0 {
+		t.Fatalf("loxilb has %d rules, want none", got)
+	}
+	assertMark(t, getIngress(t, c), pod.markKey, "")
+}
+
+func TestMtlsBackendSecretUpdateRewritesFiles(t *testing.T) {
+	pod := newTLSTestPod(t, append(mtlsSecrets(t), mtlsIngress(merged(backendVerify)))...)
 	dir := pod.loxilb.certDir
 
 	reconcileOK(t, pod.r, "web")
 
-	newCA, _ := testKeyPair(t, "client-ca-2")
 	newClientCert, newClientKey := testKeyPair(t, "loxilb-client-2")
-	updates := map[string]map[string][]byte{
-		frontendSecretName: {"client-ca.crt": newCA},
-		backendClientName:  {"tls.crt": newClientCert, "tls.key": newClientKey},
-	}
-	for name, data := range updates {
-		secret := &corev1.Secret{}
-		if err := c.Get(ctx, reqFor(name).NamespacedName, secret); err != nil {
-			t.Fatal(err)
-		}
-		secret.Data = data
-		if err := c.Update(ctx, secret); err != nil {
-			t.Fatal(err)
-		}
-	}
+	updateSecret(t, pod.r.Client, backendClientName, map[string][]byte{"tls.crt": newClientCert, "tls.key": newClientKey})
 
 	reconcileOK(t, pod.r, "web")
-	assertFile(t, frontendCAPath(dir), newCA, 0o644)
 	assertFile(t, backendFile(dir, "client.crt"), newClientCert, 0o644)
 	assertFile(t, backendFile(dir, "client.key"), newClientKey, 0o600)
 }
 
 func TestMtlsFilesRemovedWithIngress(t *testing.T) {
-	other := mtlsIngress(merged(frontendRequired))
+	other := mtlsIngress(merged(backendVerify))
 	other.Name = "other"
 	other.Spec.Rules[0].Host = "api.example.com"
 	pod := newTLSTestPod(t, append(mtlsSecrets(t), mtlsIngress(merged(frontendRequired, backendVerify)), other)...)
@@ -714,9 +810,6 @@ func TestMtlsFilesRemovedWithIngress(t *testing.T) {
 
 	reconcileOK(t, pod.r, "web")
 	reconcileOK(t, pod.r, "other")
-	if _, err := os.Stat(frontendCAPath(dir)); err != nil {
-		t.Fatalf("frontend CA file: %v", err)
-	}
 	if _, err := os.Stat(backendFile(dir, "client.key")); err != nil {
 		t.Fatalf("backend client key file: %v", err)
 	}
@@ -725,8 +818,8 @@ func TestMtlsFilesRemovedWithIngress(t *testing.T) {
 	reconcileOK(t, pod.r, "web")
 
 	assertNoPath(t, mtlsDir(dir, "web"))
-	if _, err := os.Stat(filepath.Join(mtlsDir(dir, "other"), "frontend", "client-ca.crt")); err != nil {
-		t.Fatalf("the other Ingress's CA file is gone: %v", err)
+	if _, err := os.Stat(filepath.Join(mtlsDir(dir, "other"), "backend", "client.key")); err != nil {
+		t.Fatalf("the other Ingress's client key file is gone: %v", err)
 	}
 	rule := installedRule(t, pod.loxilb)
 	if rule.Name != "default_other_https" {

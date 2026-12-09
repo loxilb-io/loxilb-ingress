@@ -102,6 +102,12 @@ func (f *fakeLoxilb) serve(w http.ResponseWriter, req *http.Request) {
 			http.Error(w, `{"code":422,"message":"refused"}`, http.StatusUnprocessableEntity)
 			return
 		}
+		// loxilb lists a rule's client certificate check with require_client_cn always set,
+		// false when the rule was posted without it.
+		if fe := model.Service.MtlsFrontend; fe != nil && fe.RequireClientCn == nil {
+			off := false
+			fe.RequireClientCn = &off
+		}
 		// loxilb has one rule per address, port, protocol, host, path and path type. A rule
 		// posted for one that exists replaces it, whatever its name.
 		replaced := false

@@ -428,7 +428,11 @@ func mtlsFrontendChanged(existing, desired *loxiapi.MtlsFrontend) bool {
 	if existing.ClientCaPath != desired.ClientCaPath {
 		return true
 	}
-	if !boolPtrEqual(existing.RequireClientCn, desired.RequireClientCn) {
+	if existing.ClientCaCertData != desired.ClientCaCertData {
+		return true
+	}
+	// loxilb lists require_client_cn as false when the rule was posted without it.
+	if boolValue(existing.RequireClientCn) != boolValue(desired.RequireClientCn) {
 		return true
 	}
 	if existing.ClientCnPattern != desired.ClientCnPattern {
@@ -941,14 +945,12 @@ func (r *LoxilbIngressReconciler) getMtlsFrontendConfig(ctx context.Context, ing
 		}
 	}
 
-	// Store certificate to filesystem and get the path
-	certPath, err := r.CertManager.StoreMtlsFrontendCert(ctx, ingress.Namespace, ingress.Name, clientCACert)
+	// The CA goes in the rule, so a new CA in the Secret changes the rule (see clientCAData).
+	caData, err := clientCAData(clientCACert)
 	if err != nil {
-		return nil, fmt.Errorf("failed to store frontend CA certificate: %w", err)
+		return nil, fmt.Errorf("secret %s/%s: %w", ingress.Namespace, secretName, err)
 	}
-
-	// Set path instead of base64 data
-	mtlsFrontend.ClientCaPath = certPath
+	mtlsFrontend.ClientCaCertData = caData
 
 	// Check CN verification
 	if requireCn, ok := ingress.Annotations[mtlsFrontendRequireCnAnnotation]; ok && requireCn == "true" {

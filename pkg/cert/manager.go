@@ -338,29 +338,10 @@ func (m *Manager) CleanupIngressCertificates(ctx context.Context, httpsHostName 
 	return nil
 }
 
-// getMtlsCertBasePath returns the base path for mTLS certificates
+// getMtlsCertBasePath returns the base path for mTLS certificates. Only backend mTLS has files;
+// the frontend client CA goes in the rule.
 func (m *Manager) getMtlsCertBasePath(namespace, ingressName string) string {
 	return filepath.Join(m.CertDir, mtlsClientSubDir, namespace, ingressName)
-}
-
-// StoreMtlsFrontendCert stores frontend mTLS CA certificate and returns the file path
-func (m *Manager) StoreMtlsFrontendCert(ctx context.Context, namespace, ingressName string, certData []byte) (string, error) {
-	logger := log.FromContext(ctx)
-
-	// Create directory: /opt/loxilb/cert/client/{namespace}/{ingress-name}/frontend
-	frontendDir := filepath.Join(m.getMtlsCertBasePath(namespace, ingressName), "frontend")
-	if err := os.MkdirAll(frontendDir, 0755); err != nil {
-		return "", fmt.Errorf("failed to create frontend directory %s: %w", frontendDir, err)
-	}
-
-	// Write client-ca.crt file
-	certPath := filepath.Join(frontendDir, "client-ca.crt")
-	if err := os.WriteFile(certPath, certData, 0644); err != nil {
-		return "", fmt.Errorf("failed to write frontend CA certificate file %s: %w", certPath, err)
-	}
-	logger.Info("created frontend CA certificate file", "path", certPath)
-
-	return certPath, nil
 }
 
 // StoreMtlsBackendCerts stores backend mTLS certificates and returns the file paths
