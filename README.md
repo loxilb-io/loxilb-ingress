@@ -329,7 +329,11 @@ loxilb verifies client certificates the same way for all the rules of a port, an
 * No client certificate is a setting too: an Ingress with `spec.tls` and no annotations differs from one with `required`.
 * Client CAs are compared as loxilb compares them: by the bytes of the bundle, apart from blank space at its start and end. Two Secrets with the same bundle are the same setting. The same certificates with other line ends (CRLF or LF), in another order, or with blank lines between them are another CA.
 * Ingresses that need different settings can't be served by the same loxilb-ingress Pods.
-* **Changing the setting.** The port takes a new setting only when no rule with the old one is left on it. So when the setting of the Ingress the port follows changes, or the client CA in a Secret that the Ingresses on the port share, each of them removes its HTTPS rules and installs them again once the others' old rules are gone. Their HTTPS paths aren't served meanwhile, usually for about 5 seconds.
+* **A new client CA.** loxilb keeps the client CA of port 443 in its certificate store, under the ID `loxilb-ingress-443-client-ca`, and the rules name it. A new CA in the Secret of the Ingress the port follows, or in one that the Ingresses on the port share, replaces the stored CA. The rules stay, so their paths stay served; connections made before keep the CA they were verified with.
+  * If another Ingress on the port still has the old CA, it leaves out its HTTPS paths (`ClientCertConflict`), and the HTTPS paths of the Ingresses with the new CA aren't served until its rules are gone. A rule never verifies client certificates against a CA that its Ingress doesn't have.
+  * If loxilb doesn't confirm the new CA, every rule that uses it is removed and installed again from the stored CA, and the Ingress gets a `ClientCANotLoaded` Warning event.
+* **A new mode or CN check.** The port takes it only when no rule with the old one is left on it. So each Ingress on the port removes its HTTPS rules and installs them again once the others' old rules are gone. Their HTTPS paths aren't served meanwhile, usually for a second or two; an Ingress that waits is tried again at least every 5 seconds.
+* A loxilb image whose `GET /netlox/v1/status/capabilities` doesn't list `frontend_client_ca_cert_id` as ready takes the CA in each rule instead. A new CA is then a new setting, like a new mode.
 
 ## Inactivity timeout
 

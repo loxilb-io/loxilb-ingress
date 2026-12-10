@@ -38,6 +38,9 @@ import (
 // with a new CA waits until the rules of other Ingresses with the old one are gone (see
 // clientcertpolicy.go).
 //
+// A loxilb that keeps client CAs in its certificate store gets the CA there instead, and the
+// rules name it (see clientca.go). The bundle is checked here all the same.
+//
 // The bundle is checked the way loxilb checks it, so a CA it would refuse is reported here
 // instead of failing the rule.
 func clientCAData(bundle []byte) (string, error) {
