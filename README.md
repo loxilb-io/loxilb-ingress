@@ -346,7 +346,7 @@ metadata:
 * kube-loxilb copies the annotations of an HTTPRoute to the Ingress it makes for it, so the annotation can be set on the HTTPRoute.
 * Rules of a `loxilb.io/direct-loadbalance-service` Ingress are not affected. They keep loxilb's own default.
 
-**Limitation: the value is per port, not per Ingress.** loxilb (`v0.9.9.2-28-g9d369d9d`, the current base image) doesn't take the timeout of a connection from the rule that serves it. When it accepts a connection, it takes the timeout of the oldest rule on the port. All HTTP rules of a Pod are on port 80 and all HTTPS rules are on port 443, so:
+**Limitation: the value is per port, not per Ingress.** loxilb (`v0.9.9.2-48-g3b143eb7`, the current base image) doesn't take the timeout of a connection from the rule that serves it. When it accepts a connection, it takes the timeout of the oldest rule on the port. All HTTP rules of a Pod are on port 80 and all HTTPS rules are on port 443, so:
 
 * The annotation of an Ingress applies to every connection on the port while that Ingress has the oldest rule there. Otherwise it applies to none, also not to the Ingress's own connections.
 * Changing the annotation installs the rules of the Ingress again, which makes them the newest on the port. The new value then usually doesn't apply.

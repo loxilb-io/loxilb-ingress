@@ -1,7 +1,7 @@
 # loxilb-ingress needs the SNI certificate API (/netlox/v1/sni/certificates) and mTLS support.
 # loxilb-inference-gateway has both; the open-source loxilb image has neither.
-# v0.9.9.2-28-g9d369d9d is a build of loxilb-inference-gateway main (9d369d9d), not a release.
-ARG LOXILB_IMG="ghcr.io/loxilb-io/loxilb-inference-gateway:v0.9.9.2-28-g9d369d9d"
+# v0.9.9.2-48-g3b143eb7 is a build of loxilb-inference-gateway main (3b143eb7), not a release.
+ARG LOXILB_IMG="ghcr.io/loxilb-io/loxilb-inference-gateway:v0.9.9.2-48-g3b143eb7"
 FROM golang:1.23-alpine AS builder
 
 RUN apk update && apk add git && apk add make
