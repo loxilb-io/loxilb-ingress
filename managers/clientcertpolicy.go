@@ -36,6 +36,9 @@ package managers
 //     of the Ingress the port follows changes, or the client CA in a Secret that several Ingresses
 //     share. The HTTPS paths of those Ingresses aren't served meanwhile: the Ingresses that wait
 //     are tried again after 5 seconds.
+//   - When loxilb keeps the client CA in its certificate store (see clientca.go), the rules name it
+//     by ID, so a new CA doesn't change their setting: the stored CA is replaced instead, and the
+//     rules stay. Only a new mode or CN check waits as above.
 
 import (
 	"bytes"
@@ -66,7 +69,7 @@ type clientCertPolicy struct {
 	// mode is "optional" or "required", or empty when no client certificate is asked for. The
 	// other fields are set only with a mode.
 	mode string
-	// ca is the client CA: a CA file, or the bundle without the spaces around it.
+	// ca is the client CA: a certificate ID, a CA file, or the bundle without the spaces around it.
 	ca        string
 	requireCN bool
 	// cnPattern is set only with requireCN.
@@ -84,7 +87,11 @@ func clientCertPolicyOf(f *loxiapi.MtlsFrontend) clientCertPolicy {
 	if p.requireCN {
 		p.cnPattern = f.ClientCnPattern
 	}
-	if f.ClientCaPath != "" {
+	if f.ClientCaCertId != "" {
+		// loxilb takes the ID alone, and compares IDs, not what they hold: a new bundle under the ID
+		// goes to every rule that names it (see clientca.go).
+		p.ca = "cert " + f.ClientCaCertId
+	} else if f.ClientCaPath != "" {
 		// loxilb uses the file when both are given.
 		p.ca = "file " + f.ClientCaPath
 	} else if bundle, err := base64.StdEncoding.DecodeString(strings.TrimSpace(f.ClientCaCertData)); err == nil {

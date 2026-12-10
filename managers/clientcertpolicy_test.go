@@ -175,6 +175,12 @@ func TestClientCertPolicyOf(t *testing.T) {
 			want:     clientCertPolicy{mode: "required", ca: required.ca, requireCN: true, cnPattern: "*.corp"},
 		},
 		{
+			// loxilb compares the ID, whatever it holds.
+			name:     "CA ID",
+			frontend: frontendByCertID(&loxiapi.MtlsFrontend{ClientCertMode: mode("required"), ClientCaCertData: data}),
+			want:     clientCertPolicy{mode: "required", ca: "cert " + clientCACertID},
+		},
+		{
 			name:     "CA file",
 			frontend: &loxiapi.MtlsFrontend{ClientCertMode: mode("optional"), ClientCaPath: "/opt/ca.crt", ClientCaCertData: data},
 			want:     clientCertPolicy{mode: "optional", ca: "file /opt/ca.crt"},

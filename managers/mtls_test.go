@@ -467,6 +467,10 @@ func TestMtlsFrontendChanged(t *testing.T) {
 			m.ClientCaPath = "/opt/loxilb/cert/client/default/web/frontend/client-ca.crt"
 			m.ClientCaCertData = ""
 		}), base(), true},
+		// A loxilb that takes the client CA by certificate ID.
+		{"CA by ID instead of data", base(), frontendByCertID(base()), true},
+		{"same CA ID", frontendByCertID(base()), frontendByCertID(base()), false},
+		{"CA ID", frontendByCertID(base()), with(func(m *loxiapi.MtlsFrontend) { m.ClientCaCertData = ""; m.ClientCaCertId = "other" }), true},
 		{"CN check off", base(), with(func(m *loxiapi.MtlsFrontend) { m.RequireClientCn = boolPtr(false) }), true},
 		{"CN check unset", base(), with(func(m *loxiapi.MtlsFrontend) { m.RequireClientCn = nil }), true},
 		// loxilb lists the flag as false when it wasn't sent.

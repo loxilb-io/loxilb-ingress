@@ -59,6 +59,17 @@ type fakeLoxilb struct {
 	// protocol had another client certificate setting. loxilb verifies client certificates one
 	// way per port, and refuses such a rule; loxilb-ingress never posts one.
 	mixedClientCerts []string
+
+	// certStore makes loxilb take the client CA by certificate ID: it lists the capability and
+	// serves /config/cert. Without it, loxilb answers neither, as builds before the capability.
+	certStore bool
+	// certs holds the stored certificates by ID.
+	certs map[string]loxiapi.Cert
+	// certPosts and certPuts count the certificates created and replaced so far.
+	certPosts, certPuts int
+	// certPutFails makes loxilb store a replaced certificate but answer 400, as when a listener
+	// couldn't load it and kept the previous one.
+	certPutFails bool
 }
 
 func newFakeLoxilb(t *testing.T) *fakeLoxilb {
@@ -85,6 +96,10 @@ func fakeClientCert(fe *loxiapi.MtlsFrontend) string {
 	if err != nil {
 		ca = []byte(fe.ClientCaCertData)
 	}
+	if fe.ClientCaCertId != "" {
+		// loxilb compares IDs, not what they hold.
+		ca = []byte("cert " + fe.ClientCaCertId)
+	}
 	cn := "no CN check"
 	if fe.RequireClientCn != nil && *fe.RequireClientCn {
 		cn = "CN " + fe.ClientCnPattern
@@ -104,6 +119,14 @@ func (f *fakeLoxilb) serve(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
 	switch {
+	case f.certStore && req.Method == http.MethodGet && req.URL.Path == "/netlox/v1/status/capabilities":
+		_ = json.NewEncoder(w).Encode(loxiapi.CapabilityStatusList{Capabilities: []loxiapi.CapabilityStatus{
+			{Name: loxiapi.CapabilityFrontendClientCACertID, Ready: true},
+		}})
+		return
+	case f.certStore && strings.HasPrefix(req.URL.Path, certBase):
+		f.serveCert(w, req)
+		return
 	case req.URL.Path == sniBase && (req.Method == http.MethodPost || req.Method == http.MethodDelete):
 		// loxilb tells the outcome in the result. Older builds answer 200 also when the call failed.
 		status, result := f.serveSNI(req)
@@ -131,6 +154,14 @@ func (f *fakeLoxilb) serve(w http.ResponseWriter, req *http.Request) {
 		if f.refusing {
 			http.Error(w, `{"code":422,"message":"refused"}`, http.StatusUnprocessableEntity)
 			return
+		}
+		// A client CA ID must name a stored CA, and comes alone.
+		if fe := model.Service.MtlsFrontend; fe != nil && fe.ClientCaCertId != "" {
+			stored, ok := f.certs[fe.ClientCaCertId]
+			if !ok || stored.Usage != loxiapi.CertUsageCA || fe.ClientCaCertData != "" || fe.ClientCaPath != "" {
+				http.Error(w, `{"code":400,"message":"Malformed arguments for API call","result":"client_ca_cert_id"}`, http.StatusBadRequest)
+				return
+			}
 		}
 		// loxilb lists a rule's client certificate check with require_client_cn always set,
 		// false when the rule was posted without it.
@@ -182,6 +213,86 @@ func (f *fakeLoxilb) serve(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	_ = json.NewEncoder(w).Encode(map[string]string{"result": "Success"})
+}
+
+const certBase = "/netlox/v1/config/cert"
+
+// serveCert serves /config/cert the way loxilb does: 201 with the ID for a created certificate,
+// an empty 200 for a replaced one, 204 for a deleted one, an empty 404 for an unknown ID, and 409
+// for an ID that exists.
+func (f *fakeLoxilb) serveCert(w http.ResponseWriter, req *http.Request) {
+	id := strings.TrimPrefix(strings.TrimPrefix(req.URL.Path, certBase), "/")
+	fail := func(status int, result string) {
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": status, "message": http.StatusText(status), "result": result})
+	}
+	if f.certs == nil {
+		f.certs = map[string]loxiapi.Cert{}
+	}
+	stored, exists := f.certs[id]
+
+	switch req.Method {
+	case http.MethodGet:
+		if !exists {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		stored.KeyPem = ""
+		_ = json.NewEncoder(w).Encode(stored)
+	case http.MethodPost, http.MethodPut:
+		var cert loxiapi.Cert
+		if err := json.NewDecoder(req.Body).Decode(&cert); err != nil || cert.CertPem == "" {
+			fail(http.StatusBadRequest, "cert: invalid body")
+			return
+		}
+		if cert.Usage == loxiapi.CertUsageCA && cert.KeyPem != "" {
+			fail(http.StatusBadRequest, "cert: a CA takes no key")
+			return
+		}
+		if req.Method == http.MethodPost {
+			if id != "" {
+				fail(http.StatusMethodNotAllowed, "unexpected request")
+				return
+			}
+			if _, ok := f.certs[cert.CertId]; ok {
+				fail(http.StatusConflict, fmt.Sprintf("certId %q already exists", cert.CertId))
+				return
+			}
+			f.certs[cert.CertId] = cert
+			f.certPosts++
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]string{"certId": cert.CertId})
+			return
+		}
+		if !exists {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		cert.CertId, cert.Usage = id, stored.Usage
+		f.certs[id] = cert
+		f.certPuts++
+		if f.certPutFails {
+			fail(http.StatusBadRequest, fmt.Sprintf("cert: certId %q is stored, but rules keep the previous material", id))
+			return
+		}
+		w.Header().Del("Content-Type")
+		w.WriteHeader(http.StatusOK)
+	case http.MethodDelete:
+		if !exists {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		for _, rule := range f.rules {
+			if fe := rule.Service.MtlsFrontend; fe != nil && fe.ClientCaCertId == id {
+				fail(http.StatusBadRequest, fmt.Sprintf("cert: certId %q is used by load-balancer rule %s", id, rule.Service.Name))
+				return
+			}
+		}
+		delete(f.certs, id)
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		fail(http.StatusMethodNotAllowed, "unexpected request")
+	}
 }
 
 func sameRuleKey(a, b loxiapi.LoadBalancerService) bool {

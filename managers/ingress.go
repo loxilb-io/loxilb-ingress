@@ -91,6 +91,8 @@ type LoxilbIngressReconciler struct {
 
 	// initialSync tracks the first reconcile pass that readiness waits for (see readiness.go).
 	initialSync initialSync
+	// clientCA remembers whether loxilb takes the client CA by certificate ID (see clientca.go).
+	clientCA clientCAStore
 }
 
 func isLoxilbIngress(ing *netv1.Ingress) bool {
@@ -168,6 +170,10 @@ func (r *LoxilbIngressReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			logger.Error(portErr, "failed to set ingress", "Ingress", req.NamespacedName)
 			return ctrl.Result{}, portErr
 		}
+		if capErr := r.detectClientCAByCertID(ctx); capErr != nil {
+			logger.Error(capErr, "failed to set ingress", "Ingress", req.NamespacedName)
+			return ctrl.Result{}, capErr
+		}
 		models, skipped, err = r.createLoxiModelList(ctx, ingress, owners, portCert)
 
 		// A path whose former rule another Ingress hasn't removed yet waits for that (see pathowners.go),
@@ -178,6 +184,18 @@ func (r *LoxilbIngressReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		models, inUse = splitPathsInUse(currLBList.Item, own, models)
 		models, certsInUse = splitClientCertsInUse(currLBList.Item, own, models)
 		inUse = append(inUse, certsInUse...)
+		// Rules that name the client CA by certificate ID need it in loxilb first (see clientca.go).
+		if err == nil {
+			var caWaits []error
+			var caErr error
+			models, caWaits, caErr = r.installClientCA(ctx, ingress, models, currLBList.Item)
+			if caErr != nil {
+				r.clearProgrammedOrLog(ctx, ingress)
+				logger.Error(caErr, "failed to set ingress", "Ingress", req.NamespacedName)
+				return ctrl.Result{}, caErr
+			}
+			inUse = append(inUse, caWaits...)
+		}
 		skipped = append(skipped, inUse...)
 	}
 
@@ -445,6 +463,9 @@ func mtlsFrontendChanged(existing, desired *loxiapi.MtlsFrontend) bool {
 		return true
 	}
 	if existing.ClientCaCertData != desired.ClientCaCertData {
+		return true
+	}
+	if existing.ClientCaCertId != desired.ClientCaCertId {
 		return true
 	}
 	// loxilb lists require_client_cn as false when the rule was posted without it.
@@ -1147,6 +1168,15 @@ func (r *LoxilbIngressReconciler) createLoxiModelList(ctx context.Context, ingre
 		return nil, nil, fmt.Errorf("failed to get mTLS backend config: %w", err)
 	}
 
+	// The rules carry the client CA, or name the one in loxilb's certificate store (see clientca.go).
+	// The setting of the Ingress is compared with the CA itself either way. An Ingress with backend
+	// verification doesn't decide the setting of the port (see hasHTTPSPaths), so it never touches
+	// the stored CA.
+	ruleFrontend := mtlsFrontend
+	if r.clientCAByCertID() && mtlsBackend == nil {
+		ruleFrontend = frontendByCertID(mtlsFrontend)
+	}
+
 	timeout := inactiveTimeout(ctx, ingress)
 	listed := make([]listedPath, 0)
 	for _, rule := range ingress.Spec.Rules {
@@ -1175,7 +1205,7 @@ func (r *LoxilbIngressReconciler) createLoxiModelList(ctx context.Context, ingre
 			}
 
 			pathPrefix, matchMode := loxilbPath(path)
-			loxisvc := r.createLoxiLoadBalancerService(ingress.Namespace, lbName, r.LoxiClient.Host, selStr, security, rule.Host, pathPrefix, matchMode, mtlsFrontend, mtlsBackend)
+			loxisvc := r.createLoxiLoadBalancerService(ingress.Namespace, lbName, r.LoxiClient.Host, selStr, security, rule.Host, pathPrefix, matchMode, ruleFrontend, mtlsBackend)
 			loxisvc.Timeout = timeout
 			listed = append(listed, listedPath{host: rule.Host, path: path, service: loxisvc})
 		}
