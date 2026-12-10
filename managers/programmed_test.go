@@ -1,7 +1,9 @@
 package managers
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -52,6 +54,11 @@ type fakeLoxilb struct {
 	// sniLoseOnConflict drops a host's certificate right after refusing to register it again,
 	// as a loxilb that restarts between two calls.
 	sniLoseOnConflict bool
+
+	// mixedClientCerts lists the rules posted while another rule on their address, port and
+	// protocol had another client certificate setting. loxilb verifies client certificates one
+	// way per port, and refuses such a rule; loxilb-ingress never posts one.
+	mixedClientCerts []string
 }
 
 func newFakeLoxilb(t *testing.T) *fakeLoxilb {
@@ -59,7 +66,30 @@ func newFakeLoxilb(t *testing.T) *fakeLoxilb {
 	f := &fakeLoxilb{}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
+	t.Cleanup(func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(f.mixedClientCerts) > 0 {
+			t.Errorf("rules posted to a port with another client certificate setting: %v", f.mixedClientCerts)
+		}
+	})
 	return f
+}
+
+// fakeClientCert is the client certificate setting of a rule, the way loxilb compares it.
+func fakeClientCert(fe *loxiapi.MtlsFrontend) string {
+	if fe == nil || fe.ClientCertMode == nil || *fe.ClientCertMode == "" || *fe.ClientCertMode == "disabled" {
+		return "none"
+	}
+	ca, err := base64.StdEncoding.DecodeString(strings.TrimSpace(fe.ClientCaCertData))
+	if err != nil {
+		ca = []byte(fe.ClientCaCertData)
+	}
+	cn := "no CN check"
+	if fe.RequireClientCn != nil && *fe.RequireClientCn {
+		cn = "CN " + fe.ClientCnPattern
+	}
+	return fmt.Sprintf("%s|%s|%s|%s", *fe.ClientCertMode, fe.ClientCaPath, bytes.TrimSpace(ca), cn)
 }
 
 func (f *fakeLoxilb) serve(w http.ResponseWriter, req *http.Request) {
@@ -107,6 +137,16 @@ func (f *fakeLoxilb) serve(w http.ResponseWriter, req *http.Request) {
 		if fe := model.Service.MtlsFrontend; fe != nil && fe.RequireClientCn == nil {
 			off := false
 			fe.RequireClientCn = &off
+		}
+		for _, rule := range f.rules {
+			if rule.Service.ExternalIP == model.Service.ExternalIP && rule.Service.Port == model.Service.Port &&
+				rule.Service.Protocol == model.Service.Protocol && !sameRuleKey(rule.Service, model.Service) &&
+				fakeClientCert(rule.Service.MtlsFrontend) != fakeClientCert(model.Service.MtlsFrontend) {
+				f.mixedClientCerts = append(f.mixedClientCerts, fmt.Sprintf("%s %s%s next to %s %s%s",
+					model.Service.Name, model.Service.Host, model.Service.PathPrefix, rule.Service.Name, rule.Service.Host, rule.Service.PathPrefix))
+				http.Error(w, `{"code":400,"message":"Malformed arguments for API call"}`, http.StatusBadRequest)
+				return
+			}
 		}
 		// loxilb has one rule per address, port, protocol, host, path and path type. A rule
 		// posted for one that exists replaces it, whatever its name.

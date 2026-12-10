@@ -34,7 +34,9 @@ import (
 //
 // loxilb reads the CA when it builds the TLS context of the listener (address and port): for the
 // first rule of the listener, or for a rule that comes to a listener left without rules. A rule
-// installed again while other rules keep the listener doesn't change the CA it uses.
+// installed again while other rules keep the listener doesn't change the CA it uses. So a rule
+// with a new CA waits until the rules of other Ingresses with the old one are gone (see
+// clientcertpolicy.go).
 //
 // The bundle is checked the way loxilb checks it, so a CA it would refuse is reported here
 // instead of failing the rule.

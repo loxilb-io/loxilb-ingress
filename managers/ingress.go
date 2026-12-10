@@ -163,10 +163,21 @@ func (r *LoxilbIngressReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			logger.Error(ownersErr, "failed to set ingress", "Ingress", req.NamespacedName)
 			return ctrl.Result{}, ownersErr
 		}
-		models, skipped, err = r.createLoxiModelList(ctx, ingress, owners)
+		portCert, portErr := r.portClientCert(ctx)
+		if portErr != nil {
+			logger.Error(portErr, "failed to set ingress", "Ingress", req.NamespacedName)
+			return ctrl.Result{}, portErr
+		}
+		models, skipped, err = r.createLoxiModelList(ctx, ingress, owners, portCert)
 
-		// A path whose former rule another Ingress hasn't removed yet waits for that (see pathowners.go).
-		models, inUse = splitPathsInUse(currLBList.Item, buildManagedRuleNameSet(req.NamespacedName, ingress), models)
+		// A path whose former rule another Ingress hasn't removed yet waits for that (see pathowners.go),
+		// and so does a rule whose port still has a rule with another client certificate setting (see
+		// clientcertpolicy.go).
+		own := buildManagedRuleNameSet(req.NamespacedName, ingress)
+		var certsInUse []error
+		models, inUse = splitPathsInUse(currLBList.Item, own, models)
+		models, certsInUse = splitClientCertsInUse(currLBList.Item, own, models)
+		inUse = append(inUse, certsInUse...)
 		skipped = append(skipped, inUse...)
 	}
 
@@ -189,10 +200,13 @@ func (r *LoxilbIngressReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 
-	// A path left out for another path isn't retried: the Ingress is reconciled again when the
-	// Ingress that has the path changes. Only paths that wait for a backend or for a rule are.
+	// A path left out for another path, or for the client certificate setting of its port, isn't
+	// retried: the Ingress is reconciled again when the Ingress that has the path or decides the
+	// setting changes. Only paths that wait for a backend or for a rule are.
 	conflicts, notReady := splitPathConflicts(skipped)
+	certConflict, notReady := splitClientCertConflict(notReady)
 	r.reportPathConflicts(ctx, ingress, conflicts)
+	r.reportClientCertConflict(ctx, ingress, certConflict)
 	retryAfter := resyncInterval
 	if len(notReady) > 0 {
 		retryAfter = backendRetryInterval
@@ -215,8 +229,10 @@ func (r *LoxilbIngressReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// answers with another Ingress's backend, so the Ingress isn't reported. The same goes for a
 	// path that waits for the rule of the Ingress that had it before: until that rule is removed,
 	// the path answers with that Ingress's backend. A path left out for another path of the
-	// Ingress answers with a backend of the Ingress itself.
-	if servedByAnotherIngress(conflicts) || len(inUse) > 0 {
+	// Ingress answers with a backend of the Ingress itself. HTTPS paths left out for the client
+	// certificate setting of the port aren't served the way the Ingress asks, so the Ingress isn't
+	// reported either.
+	if servedByAnotherIngress(conflicts) || certConflict != nil || len(inUse) > 0 {
 		r.clearProgrammedOrLog(ctx, ingress)
 	} else if err := r.markProgrammed(ctx, ingress); err != nil {
 		logger.Error(err, "failed to report programmed generation", "Ingress", req.NamespacedName, "key", r.ProgrammedKey)
@@ -737,7 +753,7 @@ func (r *LoxilbIngressReconciler) createLoxiLoadBalancerService(ns, name, extern
 	if security == 0 {
 		service.Port = 80
 	} else {
-		service.Port = 443
+		service.Port = httpsPort
 	}
 
 	return service
@@ -1108,9 +1124,12 @@ func (r *LoxilbIngressReconciler) createDirectLoxiModelList(ctx context.Context,
 // be resolved yet (no Service, no such port, or no endpoints) is left out and returned in skipped,
 // so that one failing backend doesn't take down the other paths. So is a path whose host and path
 // go to another backend: that of another path of the Ingress, or of another Ingress according to
-// owners (see pathowners.go). A nil owners leaves no path out for another Ingress.
+// owners (see pathowners.go). A nil owners leaves no path out for another Ingress. The HTTPS paths
+// are left out, with one error for all of them, when the Ingress asks for another client
+// certificate setting than port 443 follows according to portCert (see clientcertpolicy.go). A
+// nil portCert leaves none out.
 // err is set only for errors that affect the whole Ingress, such as invalid mTLS settings.
-func (r *LoxilbIngressReconciler) createLoxiModelList(ctx context.Context, ingress *netv1.Ingress, owners map[rulePath]types.NamespacedName) (models []loxiapi.LoadBalancerModel, skipped []error, err error) {
+func (r *LoxilbIngressReconciler) createLoxiModelList(ctx context.Context, ingress *netv1.Ingress, owners map[rulePath]types.NamespacedName, portCert *portClientCert) (models []loxiapi.LoadBalancerModel, skipped []error, err error) {
 	models = make([]loxiapi.LoadBalancerModel, 0)
 	selStr, isSel := ingress.Annotations["loxilb.io/epselect"]
 	if !isSel {
@@ -1165,6 +1184,12 @@ func (r *LoxilbIngressReconciler) createLoxiModelList(ctx context.Context, ingre
 	// A host and path gets one rule (see pathowners.go). The path that gets it keeps it also while
 	// its backend isn't ready.
 	self := client.ObjectKeyFromObject(ingress)
+	var certConflict *clientCertConflictError
+	if portCert != nil && client.ObjectKeyFromObject(portCert.owner) != self && mtlsBackend == nil {
+		if differ := portCert.policy.differences(clientCertPolicyOf(mtlsFrontend)); len(differ) > 0 {
+			certConflict = &clientCertConflictError{owner: client.ObjectKeyFromObject(portCert.owner), differ: differ}
+		}
+	}
 	chosen := chosenPaths(listed)
 	for i, lp := range listed {
 		backend := lp.path.Backend.Service
@@ -1174,6 +1199,10 @@ func (r *LoxilbIngressReconciler) createLoxiModelList(ctx context.Context, ingre
 			if *backend != *used.path.Backend.Service {
 				skipped = append(skipped, &pathConflictError{path: asked, owner: self, used: used.String()})
 			}
+			continue
+		}
+		if certConflict != nil && lp.service.Port == httpsPort {
+			certConflict.paths++
 			continue
 		}
 		if owner, taken := owners[asked]; taken && owner != self {
@@ -1187,6 +1216,9 @@ func (r *LoxilbIngressReconciler) createLoxiModelList(ctx context.Context, ingre
 		}
 
 		models = append(models, loxiapi.LoadBalancerModel{Service: lp.service, Endpoints: loxiep})
+	}
+	if certConflict != nil && certConflict.paths > 0 {
+		skipped = append(skipped, certConflict)
 	}
 
 	return models, skipped, nil
@@ -1364,7 +1396,11 @@ func (r *LoxilbIngressReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// A change of one Ingress can give a rule to, or take one from, another that asks for the
 		// same host and path.
 		Watches(&netv1.Ingress{}, handler.EnqueueRequestsFromMapFunc(r.ingressesSharingRulePaths), builder.WithPredicates(ingressEvents)).
+		// A change of the Ingress whose client certificate setting port 443 follows, or of the
+		// client CA in its Secret, can let in, or leave out, the HTTPS paths of the others.
+		Watches(&netv1.Ingress{}, handler.EnqueueRequestsFromMapFunc(r.ingressesSharingPortClientCert), builder.WithPredicates(ingressEvents)).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(secretToIngressMapper)).
+		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.ingressesSharingPortClientCertOfSecret)).
 		// Backend Pods come and go without the Ingress changing.
 		Watches(&discoveryv1.EndpointSlice{}, handler.EnqueueRequestsFromMapFunc(r.ingressesForEndpointSlice)).
 		Complete(r)
