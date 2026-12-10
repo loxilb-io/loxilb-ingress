@@ -802,7 +802,8 @@ func TestMtlsBackendSecretUpdateRewritesFiles(t *testing.T) {
 }
 
 func TestMtlsFilesRemovedWithIngress(t *testing.T) {
-	other := mtlsIngress(merged(backendVerify))
+	// The two share port 443, so they ask for the same client certificate setting.
+	other := mtlsIngress(merged(frontendRequired, backendVerify))
 	other.Name = "other"
 	other.Spec.Rules[0].Host = "api.example.com"
 	pod := newTLSTestPod(t, append(mtlsSecrets(t), mtlsIngress(merged(frontendRequired, backendVerify)), other)...)

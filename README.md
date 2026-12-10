@@ -311,6 +311,26 @@ loxilb sends the requests for a host and path on a port to one backend, and the 
 * An Ingress that lists a host and path more than once gets one rule for it: a `Prefix` path rather than an `Exact` one, because the `Prefix` path gets the requests of the `Exact` path as well, and otherwise the path listed first. A path left out that names another backend gets a `PathConflict` Warning event that tells which path is used. The Ingress is still reported as programmed.
 * Ingresses are told apart by port, host and path only. Ingresses that kube-loxilb makes for different Gateways share the Pod's two ports, so they conflict in the same way.
 
+## Client certificates (mTLS)
+
+An Ingress asks for client certificates with these annotations. All its paths are then HTTPS paths, also those of hosts that aren't in `spec.tls`.
+
+| Annotation | Value |
+|---|---|
+| `loxilb.io/mtls-frontend-mode` | `optional` or `required`. Without it, or with `disabled`, no client certificate is asked for. |
+| `loxilb.io/mtls-frontend-secret` | A Secret in the Ingress's namespace with the client CA bundle (PEM) under `client-ca.crt`, or else `server.crt`. |
+| `loxilb.io/mtls-frontend-require-cn` | `"true"` to check the CN of the client certificate. |
+| `loxilb.io/mtls-frontend-cn-pattern` | The CN to check against. Needed with `require-cn`. |
+
+loxilb verifies client certificates the same way for all the rules of a port, and a Pod puts the HTTPS paths of every Ingress on port 443. So the Ingresses with HTTPS paths (`spec.tls` hosts or the annotations above) share one setting: the mode, the client CA and the CN check.
+
+* Port 443 follows the oldest Ingress with HTTPS paths (by creation time, then namespace and name). An Ingress whose annotations can't be used, for example because its Secret is missing, installs nothing and doesn't count.
+* An Ingress with another setting doesn't install its HTTPS paths. It gets a `ClientCertConflict` Warning event that names the Ingress the port follows and what differs, and it isn't reported as programmed. Its HTTP paths are installed. When the Ingress the port follows changes or is deleted, the others are tried again right away.
+* No client certificate is a setting too: an Ingress with `spec.tls` and no annotations differs from one with `required`.
+* Client CAs are compared as loxilb compares them: by the bytes of the bundle, apart from blank space at its start and end. Two Secrets with the same bundle are the same setting. The same certificates with other line ends (CRLF or LF), in another order, or with blank lines between them are another CA.
+* Ingresses that need different settings can't be served by the same loxilb-ingress Pods.
+* **Changing the setting.** The port takes a new setting only when no rule with the old one is left on it. So when the setting of the Ingress the port follows changes, or the client CA in a Secret that the Ingresses on the port share, each of them removes its HTTPS rules and installs them again once the others' old rules are gone. Their HTTPS paths aren't served meanwhile, usually for about 5 seconds.
+
 ## Inactivity timeout
 
 loxilb closes a connection that has carried no data for the rule's inactivity timeout. The HTTP and HTTPS rules of an Ingress get 1800 seconds (30 minutes), the same default kube-loxilb gives its own rules. Set `loxilb.io/timeout` on the Ingress to change it:

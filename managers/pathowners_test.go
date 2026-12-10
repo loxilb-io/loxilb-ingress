@@ -288,7 +288,7 @@ func TestIngressRulePathsMatchInstalledRules(t *testing.T) {
 	for _, ing := range []*netv1.Ingress{plain, https, mixed} {
 		objs := append(webBackend(), apiBackend()...)
 		r := newTestReconciler(t, objs...)
-		models, skipped, err := r.createLoxiModelList(context.Background(), ing, nil)
+		models, skipped, err := r.createLoxiModelList(context.Background(), ing, nil, nil)
 		if err != nil || len(skipped) != 0 {
 			t.Fatalf("%s: err = %v, skipped = %v", ing.Name, err, skipped)
 		}
