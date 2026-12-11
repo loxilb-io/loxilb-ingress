@@ -99,7 +99,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	programmedKey := setupProgrammedReport(mgr)
+	programmedKey, conflictKey := setupPodReports(mgr)
 
 	go pkg.SpawnLoxiLB(enablePrometheus, proxyOnlyMode)
 
@@ -131,6 +131,7 @@ func main() {
 		CertManager:   certManager,
 		Recorder:      mgr.GetEventRecorderFor("loxilb-ingress"),
 		ProgrammedKey: programmedKey,
+		ConflictKey:   conflictKey,
 	}
 	if err = reconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create manager", "manager", "LoxilbIngress")
@@ -174,29 +175,41 @@ func waitForLoxiLB(client *loxiapi.LoxiClient) {
 	setupLog.Info("loxilb hasn't answered; starting the controller anyway", "waited", loxilbStartTimeout)
 }
 
-// setupProgrammedReport returns the annotation key this Pod reports installed Ingress generations
-// under, or "" when reporting is off. The Pod name comes from the POD_NAME env (downward API).
-// Marks left under the key by a previous run of this Pod are removed first, because loxilb starts
-// empty and the rules have to be installed again before they may be reported.
-func setupProgrammedReport(mgr ctrl.Manager) string {
+// setupPodReports returns the annotation keys this Pod reports installed Ingress generations and
+// client certificate conflicts under, each "" when that report is off. The Pod name comes from the
+// POD_NAME env (downward API). Annotations left under the keys by a previous run of this Pod are
+// removed first, because loxilb starts empty and the rules have to be installed again before they
+// may be reported.
+func setupPodReports(mgr ctrl.Manager) (programmedKey, conflictKey string) {
 	podName := os.Getenv("POD_NAME")
 	if podName == "" {
-		setupLog.Info("POD_NAME is not set; not reporting programmed Ingresses")
-		return ""
+		setupLog.Info("POD_NAME is not set; not reporting programmed Ingresses or client certificate conflicts")
+		return "", ""
 	}
 
-	key, err := managers.ProgrammedAnnotationKey(podName)
+	var keys []string
+	programmedKey, err := managers.ProgrammedAnnotationKey(podName)
 	if err != nil {
 		setupLog.Error(err, "not reporting programmed Ingresses")
-		return ""
+	} else {
+		keys = append(keys, programmedKey)
+	}
+	conflictKey, err = managers.ClientCertConflictAnnotationKey(podName)
+	if err != nil {
+		setupLog.Error(err, "not reporting client certificate conflicts")
+	} else {
+		keys = append(keys, conflictKey)
+	}
+	if len(keys) == 0 {
+		return "", ""
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := managers.ClearProgrammedAnnotations(ctx, mgr.GetAPIReader(), mgr.GetClient(), key); err != nil {
-		setupLog.Error(err, "failed to clear programmed reports of the previous run", "key", key)
+	if err := managers.ClearPodReports(ctx, mgr.GetAPIReader(), mgr.GetClient(), keys...); err != nil {
+		setupLog.Error(err, "failed to clear the reports of the previous run", "keys", keys)
 	}
 
-	setupLog.Info("reporting programmed Ingresses", "key", key)
-	return key
+	setupLog.Info("reporting on Ingresses", "keys", keys)
+	return programmedKey, conflictKey
 }

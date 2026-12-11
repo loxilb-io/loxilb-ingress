@@ -88,11 +88,18 @@ type LoxilbIngressReconciler struct {
 	// ProgrammedKey is the annotation key under which this Pod reports the Ingress generation it
 	// has installed (see programmed.go). Empty disables the report.
 	ProgrammedKey string
+	// ConflictKey is the annotation key under which this Pod reports that it leaves out the HTTPS
+	// paths of an Ingress for the client certificate setting of port 443 (see
+	// clientcertconflict.go). Empty disables the report.
+	ConflictKey string
 
 	// initialSync tracks the first reconcile pass that readiness waits for (see readiness.go).
 	initialSync initialSync
 	// clientCA remembers whether loxilb takes the client CA by certificate ID (see clientca.go).
 	clientCA clientCAStore
+	// conflictReports remembers the Ingresses this Pod wrote its conflict report on (see
+	// clientcertconflict.go).
+	conflictReports reportedConflicts
 }
 
 func isLoxilbIngress(ing *netv1.Ingress) bool {
@@ -122,6 +129,7 @@ func (r *LoxilbIngressReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// Ingress is deleted.
 		if errors.IsNotFound(err) {
 			logger.Info("This resource is deleted", "Ingress", req.NamespacedName)
+			r.conflictReports.set(req.NamespacedName, false)
 
 			existingRules := r.getManagedIngressRules(currLBList.Item, req.NamespacedName, nil)
 			return r.handleIngressDeleted(ctx, req.Namespace, req.Name, existingRules)
@@ -135,7 +143,7 @@ func (r *LoxilbIngressReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	if !isLoxilbIngress(ingress) {
 		logger.Info("Ingress no longer uses loxilb class. cleaning up managed rules", "Ingress", req.NamespacedName)
-		r.clearProgrammedOrLog(ctx, ingress)
+		r.clearReportsOrLog(ctx, ingress)
 		return r.handleIngressDeleted(ctx, req.Namespace, req.Name, existingRules)
 	}
 
@@ -203,7 +211,7 @@ func (r *LoxilbIngressReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		if cleanupErr := r.deleteManagedRules(ctx, existingRules); cleanupErr != nil {
 			logger.Error(cleanupErr, "failed to cleanup existing loxilb-ingress rules after model generation error")
 		}
-		r.clearProgrammedOrLog(ctx, ingress)
+		r.clearReportsOrLog(ctx, ingress)
 		logger.Error(err, "Failed to set ingress. failed to create loxilb loadbalancer model", "[]loxiapi.LoadBalancerModel", models)
 		return ctrl.Result{}, err
 	}
@@ -233,6 +241,9 @@ func (r *LoxilbIngressReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if len(models) == 0 && len(skipped) > 0 {
 		// Nothing could be installed, so this Pod doesn't serve the Ingress at all.
 		r.clearProgrammedOrLog(ctx, ingress)
+		if err := r.reportClientCertConflictAnnotation(ctx, ingress, certConflict); err != nil {
+			return ctrl.Result{}, err
+		}
 		logger.Error(utilerrors.NewAggregate(skipped), "no Ingress path could be installed", "Ingress", req.NamespacedName)
 		return ctrl.Result{RequeueAfter: retryAfter}, nil
 	}
@@ -249,12 +260,24 @@ func (r *LoxilbIngressReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// the path answers with that Ingress's backend. A path left out for another path of the
 	// Ingress answers with a backend of the Ingress itself. HTTPS paths left out for the client
 	// certificate setting of the port aren't served the way the Ingress asks, so the Ingress isn't
-	// reported either.
+	// reported either; the client certificate conflict report says why instead. A report that goes
+	// away is removed before the mark is written, and the mark before a report is written, so the
+	// Ingress never shows both from this Pod.
+	if certConflict == nil {
+		if err := r.reportClientCertConflictAnnotation(ctx, ingress, nil); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	if servedByAnotherIngress(conflicts) || certConflict != nil || len(inUse) > 0 {
 		r.clearProgrammedOrLog(ctx, ingress)
 	} else if err := r.markProgrammed(ctx, ingress); err != nil {
 		logger.Error(err, "failed to report programmed generation", "Ingress", req.NamespacedName, "key", r.ProgrammedKey)
 		return ctrl.Result{}, err
+	}
+	if certConflict != nil {
+		if err := r.reportClientCertConflictAnnotation(ctx, ingress, certConflict); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	if len(skipped) > 0 {
@@ -270,6 +293,13 @@ func (r *LoxilbIngressReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 func (r *LoxilbIngressReconciler) clearProgrammedOrLog(ctx context.Context, ingress *netv1.Ingress) {
 	if err := r.clearProgrammed(ctx, ingress); err != nil {
 		log.FromContext(ctx).Error(err, "failed to clear programmed report", "Ingress", client.ObjectKeyFromObject(ingress), "key", r.ProgrammedKey)
+	}
+}
+
+func (r *LoxilbIngressReconciler) clearReportsOrLog(ctx context.Context, ingress *netv1.Ingress) {
+	if err := r.clearReports(ctx, ingress); err != nil {
+		log.FromContext(ctx).Error(err, "failed to clear programmed and client certificate conflict reports", "Ingress", client.ObjectKeyFromObject(ingress),
+			"keys", []string{r.ProgrammedKey, r.ConflictKey})
 	}
 }
 
@@ -1401,7 +1431,7 @@ func (r *LoxilbIngressReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			if !okOld || !okNew {
 				return false
 			}
-			if onlyOthersMarksChanged(ingOld, ingNew, r.ProgrammedKey) {
+			if onlyOthersMarksChanged(ingOld, ingNew, r.ProgrammedKey, r.ConflictKey) {
 				return false
 			}
 			// An Ingress that left the loxilb class still has rules to remove.

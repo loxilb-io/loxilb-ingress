@@ -26,7 +26,8 @@ package managers
 // The value is the generation whose spec the Pod has installed. It is written only after the rules
 // were installed, and removed when the Pod fails to install them or drops them. Each Pod writes
 // only its own key with a JSON merge patch, so Pods never overwrite each other. Pods that report
-// carry the label loxilb.io/programmed-report=v1 (set in the manifest).
+// carry the label loxilb.io/programmed-report=v1 (set in the manifest). A Pod that leaves out HTTPS
+// paths for the client certificate setting of port 443 also writes why (see clientcertconflict.go).
 
 import (
 	"context"
@@ -68,7 +69,7 @@ func (r *LoxilbIngressReconciler) markProgrammed(ctx context.Context, ingress *n
 	if current, ok := ingress.Annotations[r.ProgrammedKey]; ok && current == value {
 		return nil
 	}
-	return patchProgrammedAnnotation(ctx, r.Client, ingress, r.ProgrammedKey, &value)
+	return patchAnnotations(ctx, r.Client, ingress, map[string]*string{r.ProgrammedKey: &value})
 }
 
 // clearProgrammed removes this Pod's mark when its rules for the Ingress are not installed.
@@ -78,14 +79,34 @@ func (r *LoxilbIngressReconciler) clearProgrammed(ctx context.Context, ingress *
 	if r.ProgrammedKey == "" {
 		return nil
 	}
-	return patchProgrammedAnnotation(ctx, r.Client, ingress, r.ProgrammedKey, nil)
+	return patchAnnotations(ctx, r.Client, ingress, map[string]*string{r.ProgrammedKey: nil})
 }
 
-// patchProgrammedAnnotation sets key to *value, or removes it when value is nil.
-func patchProgrammedAnnotation(ctx context.Context, c client.Writer, ingress *netv1.Ingress, key string, value *string) error {
+// clearReports removes this Pod's mark and its client certificate conflict report (see
+// clientcertconflict.go) when it installs nothing of the Ingress for a reason other than the
+// client certificate setting of port 443. Like clearProgrammed, it patches whatever the cache shows.
+func (r *LoxilbIngressReconciler) clearReports(ctx context.Context, ingress *netv1.Ingress) error {
+	values := map[string]*string{}
+	for _, key := range []string{r.ProgrammedKey, r.ConflictKey} {
+		if key != "" {
+			values[key] = nil
+		}
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	if err := patchAnnotations(ctx, r.Client, ingress, values); err != nil {
+		return err
+	}
+	r.conflictReports.set(client.ObjectKeyFromObject(ingress), false)
+	return nil
+}
+
+// patchAnnotations sets each key to its value, or removes it when the value is nil.
+func patchAnnotations(ctx context.Context, c client.Writer, ingress *netv1.Ingress, values map[string]*string) error {
 	patch, err := json.Marshal(map[string]any{
 		"metadata": map[string]any{
-			"annotations": map[string]*string{key: value},
+			"annotations": values,
 		},
 	})
 	if err != nil {
@@ -97,10 +118,10 @@ func patchProgrammedAnnotation(ctx context.Context, c client.Writer, ingress *ne
 	return nil
 }
 
-// ClearProgrammedAnnotations removes the marks under key from every Ingress. It runs before the
+// ClearPodReports removes the annotations under keys from every Ingress. It runs before the
 // controller starts: a restarted container keeps its Pod name but starts with an empty loxilb, so
-// marks left by the previous run would claim rules that are no longer installed.
-func ClearProgrammedAnnotations(ctx context.Context, reader client.Reader, writer client.Writer, key string) error {
+// the marks and reports left by the previous run would describe rules that are no longer installed.
+func ClearPodReports(ctx context.Context, reader client.Reader, writer client.Writer, keys ...string) error {
 	ingresses := &netv1.IngressList{}
 	if err := reader.List(ctx, ingresses); err != nil {
 		return err
@@ -108,30 +129,44 @@ func ClearProgrammedAnnotations(ctx context.Context, reader client.Reader, write
 
 	for i := range ingresses.Items {
 		ingress := &ingresses.Items[i]
-		if _, ok := ingress.Annotations[key]; !ok {
+		values := map[string]*string{}
+		for _, key := range keys {
+			if _, ok := ingress.Annotations[key]; ok {
+				values[key] = nil
+			}
+		}
+		if len(values) == 0 {
 			continue
 		}
-		if err := patchProgrammedAnnotation(ctx, writer, ingress, key, nil); err != nil {
-			return fmt.Errorf("failed to clear %s on ingress %s/%s: %w", key, ingress.Namespace, ingress.Name, err)
+		if err := patchAnnotations(ctx, writer, ingress, values); err != nil {
+			return fmt.Errorf("failed to clear %s on ingress %s/%s: %w", strings.Join(keys, ", "), ingress.Namespace, ingress.Name, err)
 		}
 	}
 	return nil
 }
 
-// onlyOthersMarksChanged reports whether an Ingress update changed nothing but programmed
-// annotations, while this Pod's own mark stayed as it was or now matches the generation (that is
-// the update this Pod's own patch makes). Such updates need no reconcile; without this filter
-// every Pod's mark would make every Pod reconcile the Ingress again. If someone else removes or
-// changes this Pod's mark, the update still goes through so the mark is restored.
-func onlyOthersMarksChanged(oldIng, newIng *netv1.Ingress, ownKey string) bool {
-	oldMarks, oldRest := splitProgrammedAnnotations(oldIng.Annotations)
-	newMarks, newRest := splitProgrammedAnnotations(newIng.Annotations)
-	if equality.Semantic.DeepEqual(oldMarks, newMarks) {
+// onlyOthersMarksChanged reports whether an Ingress update changed nothing but the annotations
+// Pods report under (programmed marks and client certificate conflict reports), while this Pod's
+// own mark stayed as it was or now matches the generation (that is the update this Pod's own patch
+// makes), and its own conflict report stayed as it was. Such updates need no reconcile; without
+// this filter every Pod's mark would make every Pod reconcile the Ingress again. If someone else
+// removes or changes this Pod's mark or report, the update still goes through so they are restored.
+//
+// A change of the Pod's own conflict report always goes through, its own writes included, as they
+// can't be told apart from someone else's. That is one reconcile more after each report, which is
+// rare.
+func onlyOthersMarksChanged(oldIng, newIng *netv1.Ingress, ownKey, ownConflictKey string) bool {
+	oldReports, oldRest := splitPodReports(oldIng.Annotations)
+	newReports, newRest := splitPodReports(newIng.Annotations)
+	if equality.Semantic.DeepEqual(oldReports, newReports) {
 		return false
 	}
 
-	if ownKey != "" && oldMarks[ownKey] != newMarks[ownKey] &&
-		newMarks[ownKey] != strconv.FormatInt(newIng.Generation, 10) {
+	if ownKey != "" && oldReports[ownKey] != newReports[ownKey] &&
+		newReports[ownKey] != strconv.FormatInt(newIng.Generation, 10) {
+		return false
+	}
+	if ownConflictKey != "" && oldReports[ownConflictKey] != newReports[ownConflictKey] {
 		return false
 	}
 
@@ -143,15 +178,16 @@ func onlyOthersMarksChanged(oldIng, newIng *netv1.Ingress, ownKey string) bool {
 	return equality.Semantic.DeepEqual(oldCopy, newCopy)
 }
 
-func splitProgrammedAnnotations(annotations map[string]string) (marks, rest map[string]string) {
-	marks = map[string]string{}
+// splitPodReports separates the annotations Pods report under from the others.
+func splitPodReports(annotations map[string]string) (reports, rest map[string]string) {
+	reports = map[string]string{}
 	rest = map[string]string{}
 	for k, v := range annotations {
-		if isProgrammedAnnotation(k) {
-			marks[k] = v
+		if isProgrammedAnnotation(k) || isClientCertConflictAnnotation(k) {
+			reports[k] = v
 		} else {
 			rest[k] = v
 		}
 	}
-	return marks, rest
+	return reports, rest
 }

@@ -281,6 +281,7 @@ Here `loxilb-ingress-x7k2p` serves the current spec, and `loxilb-ingress-m4q9z` 
 * When a container restarts, it removes its annotations at startup and writes them again after it reinstalls the rules. Annotations of Pods that no longer exist are left in place.
 * Pods that report carry the label `loxilb.io/programmed-report: "v1"`. Reporting needs the `POD_NAME` env and `patch` on `ingresses`, both in [manifests/loxilb-ingress-deploy.yml](manifests/loxilb-ingress-deploy.yml).
 * The Pod name must be 52 characters or shorter, because the part of the key after `loxilb.io/` can be at most 63 characters. A Pod with a longer name logs an error and doesn't report.
+* A Pod that leaves out the HTTPS paths of an Ingress for the client certificate setting of port 443 also writes why, under `loxilb.io/client-cert-conflict.<Pod name>` (see [Client certificates (mTLS)](#client-certificates-mtls)).
 
 ## Backends that aren't ready and Pod readiness
 
@@ -326,6 +327,16 @@ loxilb verifies client certificates the same way for all the rules of a port, an
 
 * Port 443 follows the oldest Ingress with HTTPS paths (by creation time, then namespace and name). An Ingress whose annotations can't be used, for example because its Secret is missing, installs nothing and doesn't count.
 * An Ingress with another setting doesn't install its HTTPS paths. It gets a `ClientCertConflict` Warning event that names the Ingress the port follows and what differs, and it isn't reported as programmed. Its HTTP paths are installed. When the Ingress the port follows changes or is deleted, the others are tried again right away.
+* Each Pod that leaves the HTTPS paths out also writes why on the Ingress, next to its programmed mark (see [Checking which Pods have installed an Ingress](#checking-which-pods-have-installed-an-ingress)):
+
+  ```
+  loxilb.io/client-cert-conflict.loxilb-ingress-x7k2p: {"generation":3,"owner":"default/secure","differ":["mode"],"paths":1}
+  ```
+
+  * `generation` is the `metadata.generation` of the Ingress the Pod decided on, `owner` the Ingress the port follows, `differ` what this Ingress asks for otherwise (`mode`, `client CA`, `CN check`, as in the event), and `paths` the number of HTTPS paths left out.
+  * The Pod removes it once it no longer leaves the paths out for this reason, when the Ingress leaves the loxilb class, and when it installs nothing of the Ingress because the Ingress's mTLS annotations can't be used. It removes its annotations when its container starts, and writes one again if someone else removes or changes it. A Pod's programmed mark and this annotation are never on the Ingress at the same time.
+  * `generation` changes only with the spec of this Ingress. Changing its client certificate annotations, or anything of the Ingress the port follows, doesn't change it, so until a Pod has reconciled the Ingress again, its annotation can describe how things were before.
+  * The Pod name must be 42 characters or shorter for this key. A Pod with a longer name logs an error and doesn't write it.
 * No client certificate is a setting too: an Ingress with `spec.tls` and no annotations differs from one with `required`.
 * Client CAs are compared as loxilb compares them: by the bytes of the bundle, apart from blank space at its start and end. Two Secrets with the same bundle are the same setting. The same certificates with other line ends (CRLF or LF), in another order, or with blank lines between them are another CA.
 * Ingresses that need different settings can't be served by the same loxilb-ingress Pods.

@@ -401,9 +401,10 @@ func testIngress(path string, generation int64) *netv1.Ingress {
 }
 
 type testPod struct {
-	r       *LoxilbIngressReconciler
-	loxilb  *fakeLoxilb
-	markKey string
+	r           *LoxilbIngressReconciler
+	loxilb      *fakeLoxilb
+	markKey     string
+	conflictKey string
 }
 
 // newTestPods builds loxilb-ingress Pods that share one API server but each have their own loxilb.
@@ -416,6 +417,10 @@ func newTestPods(t *testing.T, names []string, objs ...client.Object) []testPod 
 		if err != nil {
 			t.Fatal(err)
 		}
+		conflictKey, err := ClientCertConflictAnnotationKey(name)
+		if err != nil {
+			t.Fatal(err)
+		}
 		lb := newFakeLoxilb(t)
 		pods = append(pods, testPod{
 			r: &LoxilbIngressReconciler{
@@ -423,9 +428,11 @@ func newTestPods(t *testing.T, names []string, objs ...client.Object) []testPod 
 				Scheme:        shared.Scheme,
 				LoxiClient:    lb.client(t),
 				ProgrammedKey: key,
+				ConflictKey:   conflictKey,
 			},
-			loxilb:  lb,
-			markKey: key,
+			loxilb:      lb,
+			markKey:     key,
+			conflictKey: conflictKey,
 		})
 	}
 	return pods
@@ -581,19 +588,25 @@ func TestProgrammedReportDisabledWithoutKey(t *testing.T) {
 	}
 }
 
-func TestClearProgrammedAnnotations(t *testing.T) {
+func TestClearPodReports(t *testing.T) {
 	ctx := context.Background()
 	own, _ := ProgrammedAnnotationKey("loxilb-ingress-aaaaa")
+	ownConflict, _ := ClientCertConflictAnnotationKey("loxilb-ingress-aaaaa")
 	other, _ := ProgrammedAnnotationKey("loxilb-ingress-bbbbb")
+	otherConflict, _ := ClientCertConflictAnnotationKey("loxilb-ingress-bbbbb")
+	report := `{"generation":3,"owner":"default/secure","differ":["mode"],"paths":1}`
 
 	marked := testIngress("/", 3)
 	marked.Annotations = map[string]string{own: "3", other: "3", "loxilb.io/epselect": "rr"}
+	reported := testIngress("/", 3)
+	reported.Name = "reported"
+	reported.Annotations = map[string]string{ownConflict: report, otherConflict: report}
 	unmarked := testIngress("/", 1)
 	unmarked.Name = "other"
 	unmarked.Annotations = map[string]string{other: "1"}
 
-	r := newTestReconciler(t, marked, unmarked)
-	if err := ClearProgrammedAnnotations(ctx, r.Client, r.Client, own); err != nil {
+	r := newTestReconciler(t, marked, reported, unmarked)
+	if err := ClearPodReports(ctx, r.Client, r.Client, own, ownConflict); err != nil {
 		t.Fatal(err)
 	}
 
@@ -606,6 +619,12 @@ func TestClearProgrammedAnnotations(t *testing.T) {
 	if got.Annotations["loxilb.io/epselect"] != "rr" {
 		t.Errorf("other annotations changed: %v", got.Annotations)
 	}
+
+	if err := r.Get(ctx, client.ObjectKeyFromObject(reported), got); err != nil {
+		t.Fatal(err)
+	}
+	assertMark(t, got, ownConflict, "")
+	assertMark(t, got, otherConflict, report)
 
 	if err := r.Get(ctx, client.ObjectKeyFromObject(unmarked), got); err != nil {
 		t.Fatal(err)
@@ -627,7 +646,10 @@ func TestProgrammedAnnotationKey(t *testing.T) {
 
 func TestOnlyOthersMarksChanged(t *testing.T) {
 	own, _ := ProgrammedAnnotationKey("loxilb-ingress-aaaaa")
+	ownConflict, _ := ClientCertConflictAnnotationKey("loxilb-ingress-aaaaa")
 	other, _ := ProgrammedAnnotationKey("loxilb-ingress-bbbbb")
+	otherConflict, _ := ClientCertConflictAnnotationKey("loxilb-ingress-bbbbb")
+	report := `{"generation":2,"owner":"default/secure","differ":["mode"],"paths":1}`
 
 	base := func() *netv1.Ingress {
 		ing := testIngress("/", 2)
@@ -655,6 +677,18 @@ func TestOnlyOthersMarksChanged(t *testing.T) {
 			i.Spec.Rules[0].HTTP.Paths[0].Path = "/v2"
 		}, false},
 		{"nothing changed (resync)", func(i *netv1.Ingress) {}, false},
+		{"other Pod's conflict report added", func(i *netv1.Ingress) { i.Annotations[otherConflict] = report }, true},
+		{"other Pod's mark and conflict report added", func(i *netv1.Ingress) {
+			i.Annotations[other] = "2"
+			i.Annotations[otherConflict] = report
+		}, true},
+		// This Pod's own report, whether it wrote it or someone else did, so that a report the cache
+		// didn't show yet is removed if the conflict is over.
+		{"own conflict report written", func(i *netv1.Ingress) { i.Annotations[ownConflict] = report }, false},
+		{"other annotation changed with a conflict report", func(i *netv1.Ingress) {
+			i.Annotations[otherConflict] = report
+			i.Annotations["loxilb.io/epselect"] = "hash"
+		}, false},
 	}
 
 	for _, tt := range tests {
@@ -662,7 +696,7 @@ func TestOnlyOthersMarksChanged(t *testing.T) {
 			oldIng, newIng := base(), base()
 			newIng.ResourceVersion = "11"
 			tt.mutate(newIng)
-			if got := onlyOthersMarksChanged(oldIng, newIng, own); got != tt.want {
+			if got := onlyOthersMarksChanged(oldIng, newIng, own, ownConflict); got != tt.want {
 				t.Fatalf("onlyOthersMarksChanged = %v, want %v", got, tt.want)
 			}
 		})
@@ -672,8 +706,31 @@ func TestOnlyOthersMarksChanged(t *testing.T) {
 	oldIng, newIng := base(), base()
 	oldIng.Annotations[own] = "1"
 	newIng.ResourceVersion = "11"
-	if !onlyOthersMarksChanged(oldIng, newIng, own) {
+	if !onlyOthersMarksChanged(oldIng, newIng, own, ownConflict) {
 		t.Fatal("own patch to the current generation should not trigger a reconcile")
+	}
+
+	// Another Pod removes its report.
+	oldIng, newIng = base(), base()
+	oldIng.Annotations[otherConflict] = report
+	newIng.ResourceVersion = "11"
+	if !onlyOthersMarksChanged(oldIng, newIng, own, ownConflict) {
+		t.Fatal("another Pod's conflict report going away should not trigger a reconcile")
+	}
+
+	// Someone else removes or changes this Pod's conflict report: it is written again.
+	for name, mutate := range map[string]func(*netv1.Ingress){
+		"removed": func(i *netv1.Ingress) { delete(i.Annotations, ownConflict) },
+		"changed": func(i *netv1.Ingress) { i.Annotations[ownConflict] = `{}` },
+	} {
+		oldIng, newIng := base(), base()
+		oldIng.Annotations[ownConflict] = report
+		newIng.Annotations[ownConflict] = report
+		newIng.ResourceVersion = "11"
+		mutate(newIng)
+		if onlyOthersMarksChanged(oldIng, newIng, own, ownConflict) {
+			t.Fatalf("own conflict report %s by someone else should trigger a reconcile", name)
+		}
 	}
 }
 
