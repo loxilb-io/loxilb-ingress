@@ -488,6 +488,23 @@ metadata:
 - Not applied to Direct LoadBalancing mode rules
 - **Limitation:** loxilb currently gives every connection on a port (80 or 443) the timeout of the oldest rule on that port, so the value isn't applied per Ingress. Use the same value on every Ingress, or none. See the README for details
 
+#### 6. Forwarded Headers
+
+**Annotation:** `loxilb.io/forwarded-for`
+
+With `"true"`, loxilb writes `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` on every request of the Ingress's HTTP and HTTPS rules, after removing what the client sent under those names.
+
+```yaml
+metadata:
+  annotations:
+    loxilb.io/forwarded-for: "true"
+```
+
+- `X-Forwarded-For` is the address the loxilb-ingress Pod sees. Behind a Service with `externalTrafficPolicy: Cluster` or loxilb in `onearm` mode, that isn't the client's address
+- Any other value, or no annotation, leaves the headers as they are
+- Not applied to Direct LoadBalancing mode rules
+- Needs a loxilb that lists `forwarded_for` in the `features` of `GET /netlox/v1/version`, as the current base image does. Otherwise the Ingress gets a `ForwardedForIgnored` Warning event. See the README for details
+
 ### PathType Configuration
 
 Supports standard Kubernetes Ingress PathTypes.
@@ -962,6 +979,7 @@ curl -k https://myapp.example.com
 | `external-backend-service` | `"true"` | Enable external Namespace backends |
 | `service-<name>-namespace` | Namespace | Namespace for specific service |
 | `loxilb.io/timeout` | Seconds (default `1800`, max `86400`) | Inactivity timeout of HTTP/HTTPS rules |
+| `loxilb.io/forwarded-for` | `"true"` | loxilb writes the X-Forwarded-For/Proto/Host headers |
 
 ### Supported Features
 

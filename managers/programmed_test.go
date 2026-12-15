@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -70,6 +71,18 @@ type fakeLoxilb struct {
 	// certPutFails makes loxilb store a replaced certificate but answer 400, as when a listener
 	// couldn't load it and kept the previous one.
 	certPutFails bool
+
+	// features is what loxilb lists in the features of GET /netlox/v1/version. Without
+	// forwarded_for, loxilb takes the field of a rule and drops it, as builds before the feature.
+	features []string
+	// versionFailing makes GET /netlox/v1/version fail.
+	versionFailing bool
+	// versionQueries counts the version queries so far.
+	versionQueries int
+	// refusedForwardedFor lists the rules posted with forwarded_for that loxilb refuses: it takes
+	// the field only on a fullproxy TCP rule whose backend protocol is http1. loxilb-ingress never
+	// posts one.
+	refusedForwardedFor []string
 }
 
 func newFakeLoxilb(t *testing.T) *fakeLoxilb {
@@ -82,6 +95,9 @@ func newFakeLoxilb(t *testing.T) *fakeLoxilb {
 		defer f.mu.Unlock()
 		if len(f.mixedClientCerts) > 0 {
 			t.Errorf("rules posted to a port with another client certificate setting: %v", f.mixedClientCerts)
+		}
+		if len(f.refusedForwardedFor) > 0 {
+			t.Errorf("rules posted with forwarded_for that loxilb refuses: %v", f.refusedForwardedFor)
 		}
 	})
 	return f
@@ -119,6 +135,18 @@ func (f *fakeLoxilb) serve(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
 	switch {
+	case req.Method == http.MethodGet && req.URL.Path == "/netlox/v1/version":
+		f.versionQueries++
+		if f.versionFailing {
+			http.Error(w, "version is not available", http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(loxiapi.VersionModel{
+			Version:  "v0.9.9.2-test",
+			Product:  loxiapi.ProductInferenceGateway,
+			Features: f.features,
+		})
+		return
 	case f.certStore && req.Method == http.MethodGet && req.URL.Path == "/netlox/v1/status/capabilities":
 		_ = json.NewEncoder(w).Encode(loxiapi.CapabilityStatusList{Capabilities: []loxiapi.CapabilityStatus{
 			{Name: loxiapi.CapabilityFrontendClientCACertID, Ready: true},
@@ -154,6 +182,17 @@ func (f *fakeLoxilb) serve(w http.ResponseWriter, req *http.Request) {
 		if f.refusing {
 			http.Error(w, `{"code":422,"message":"refused"}`, http.StatusUnprocessableEntity)
 			return
+		}
+		if s := model.Service; s.ForwardedFor {
+			switch {
+			case !slices.Contains(f.features, loxiapi.FeatureForwardedFor):
+				// A build without the feature doesn't know the field.
+				model.Service.ForwardedFor = false
+			case s.Mode != 4 || s.Protocol != "tcp" || s.BackendProtocol != "http1":
+				f.refusedForwardedFor = append(f.refusedForwardedFor, s.Name)
+				http.Error(w, `{"code":400,"message":"Malformed arguments for API call","result":"forwarded_for"}`, http.StatusBadRequest)
+				return
+			}
 		}
 		// A client CA ID must name a stored CA, and comes alone.
 		if fe := model.Service.MtlsFrontend; fe != nil && fe.ClientCaCertId != "" {

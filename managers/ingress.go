@@ -165,6 +165,10 @@ func (r *LoxilbIngressReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	var models []loxiapi.LoadBalancerModel
 	var skipped, inUse []error
 	if _, isok := ingress.Annotations["loxilb.io/direct-loadbalance-service"]; isok {
+		if forwardedForAsked(ingress) {
+			// loxilb refuses forwarded_for on a rule that isn't an HTTP/1 TCP rule.
+			r.reportForwardedForIgnored(ctx, ingress, "the rules of a direct-loadbalance Ingress don't take it")
+		}
 		models, skipped, err = r.createDirectLoxiModelList(ctx, ingress)
 	} else {
 		// Nothing is installed yet, so a failure here leaves the rules as they are.
@@ -182,7 +186,13 @@ func (r *LoxilbIngressReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			logger.Error(capErr, "failed to set ingress", "Ingress", req.NamespacedName)
 			return ctrl.Result{}, capErr
 		}
+		forwardedFor, ffErr := r.forwardedFor(ctx, ingress)
+		if ffErr != nil {
+			logger.Error(ffErr, "failed to set ingress", "Ingress", req.NamespacedName)
+			return ctrl.Result{}, ffErr
+		}
 		models, skipped, err = r.createLoxiModelList(ctx, ingress, owners, portCert)
+		setForwardedFor(models, forwardedFor)
 
 		// A path whose former rule another Ingress hasn't removed yet waits for that (see pathowners.go),
 		// and so does a rule whose port still has a rule with another client certificate setting (see
@@ -451,6 +461,10 @@ func serviceConfigChanged(existing, desired loxiapi.LoadBalancerService) bool {
 	}
 	// Rules installed without a timeout (direct-loadbalance) run with loxilb's default.
 	if desired.Timeout != 0 && existing.Timeout != desired.Timeout {
+		return true
+	}
+	// loxilb lists the field only when it is set.
+	if existing.ForwardedFor != desired.ForwardedFor {
 		return true
 	}
 
