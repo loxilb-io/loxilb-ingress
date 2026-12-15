@@ -3,7 +3,7 @@ module loxilb.io/loxilb-ingress-manager
 go 1.25.0
 
 require (
-	github.com/loxilb-io/kube-loxilb v0.9.9-0.20261210071347-0a93ccba87e9
+	github.com/loxilb-io/kube-loxilb v0.9.9-0.20261215040515-02c1df88a418
 	k8s.io/api v0.35.3
 	k8s.io/apimachinery v0.35.3
 	k8s.io/client-go v0.35.3
