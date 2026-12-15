@@ -11,6 +11,10 @@ const (
 	// TimeoutAnnotation is the inactivity timeout, in seconds, of an Ingress's HTTP and HTTPS
 	// rules. kube-loxilb reads the same annotation on Services.
 	TimeoutAnnotation = "loxilb.io/timeout"
+	// ForwardedForAnnotation, when "true", has loxilb write X-Forwarded-For, X-Forwarded-Proto and
+	// X-Forwarded-Host on every request of an Ingress's HTTP and HTTPS rules, in place of what the
+	// client sent under those names.
+	ForwardedForAnnotation = "loxilb.io/forwarded-for"
 )
 
 const (

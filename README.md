@@ -368,6 +368,31 @@ metadata:
 * An Ingress with a short timeout and the oldest rule closes the quiet connections of every Ingress on the port.
 * The timeout is dependable only when every Ingress on the port has the same value. That is the case when none has the annotation: every connection gets 1800 seconds.
 
+## X-Forwarded-For, X-Forwarded-Proto and X-Forwarded-Host
+
+Set `loxilb.io/forwarded-for: "true"` on an Ingress to have loxilb write these headers on every request of the Ingress's HTTP and HTTPS rules:
+
+```
+metadata:
+  annotations:
+    loxilb.io/forwarded-for: "true"
+```
+
+| Header | Value |
+|---|---|
+| `X-Forwarded-For` | The address the connection comes from, as the loxilb-ingress Pod sees it |
+| `X-Forwarded-Proto` | `http` or `https` |
+| `X-Forwarded-Host` | The `Host` of the request |
+
+* What the client sent under these names is removed first, so a client can't choose the values. This also drops the values of a proxy in front that adds them.
+* The address is the one the Pod sees. If the source address is replaced on the way to the Pod, the header carries that address, not the client's. This happens behind a Service with `externalTrafficPolicy: Cluster`, or behind loxilb in `onearm` mode.
+* Any other value, or no annotation, leaves the headers as loxilb handles them by default.
+* Changing the annotation installs the rules of the Ingress again, so its paths aren't served for a moment.
+* The value belongs to each Ingress's rules, so Ingresses on the same port may differ.
+* Rules of a `loxilb.io/direct-loadbalance-service` Ingress don't take it. The Ingress gets a `ForwardedForIgnored` Warning event.
+* It needs a loxilb whose `GET /netlox/v1/version` lists `forwarded_for` in `features`. The current base image `v0.9.9.2-69-g086576d0` does. With an older one the rules are installed without the headers, and the Ingress gets a `ForwardedForIgnored` Warning event.
+* Pods of this build carry the annotation `loxilb.io/ingress-features: "forwarded-for"`, set in [manifests/loxilb-ingress-deploy.yml](manifests/loxilb-ingress-deploy.yml). kube-loxilb reads it to know that the Pods apply the annotation.
+
 ## TLS certificates
 
 loxilb keeps one certificate per host. loxilb-ingress writes the certificate of each `spec.tls` host to `/opt/loxilb/cert/<host>/` and registers it with loxilb.

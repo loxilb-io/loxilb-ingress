@@ -117,6 +117,10 @@ spec:
   template:
     metadata:
       name: loxilb-ingress
+      annotations:
+        # Ingress annotations this build applies and older builds pass over, by name without
+        # "loxilb.io/". kube-loxilb sets one only when every loxilb-ingress Pod lists it.
+        loxilb.io/ingress-features: "forwarded-for"
       labels:
         app: loxilb-ingress
         app.kubernetes.io/instance: loxilb-ingress

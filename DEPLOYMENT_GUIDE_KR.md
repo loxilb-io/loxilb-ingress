@@ -488,6 +488,23 @@ metadata:
 - Direct LoadBalancing 모드의 규칙에는 적용되지 않습니다
 - **제한:** 현재 loxilb는 한 포트(80 또는 443)의 모든 연결에 그 포트에서 가장 오래된 규칙의 타임아웃을 적용하므로, 값이 Ingress별로 걸리지 않습니다. 모든 Ingress에 같은 값을 쓰거나 annotation을 쓰지 마세요. 자세한 내용은 README 참고
 
+#### 6. Forwarded 헤더
+
+**Annotation:** `loxilb.io/forwarded-for`
+
+`"true"`이면 loxilb가 Ingress의 HTTP/HTTPS 규칙으로 오는 모든 요청에 `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`를 씁니다. 클라이언트가 같은 이름으로 보낸 값은 먼저 지웁니다.
+
+```yaml
+metadata:
+  annotations:
+    loxilb.io/forwarded-for: "true"
+```
+
+- `X-Forwarded-For`는 loxilb-ingress Pod가 본 주소입니다. `externalTrafficPolicy: Cluster`인 Service나 `onearm` 모드의 loxilb를 거치면 클라이언트의 주소가 아닙니다
+- 다른 값이거나 annotation이 없으면 헤더를 그대로 둡니다
+- Direct LoadBalancing 모드의 규칙에는 적용되지 않습니다
+- `GET /netlox/v1/version`의 `features`에 `forwarded_for`가 있는 loxilb가 필요합니다. 지금 베이스 이미지에는 있습니다. 없으면 Ingress에 `ForwardedForIgnored` Warning 이벤트가 남습니다. 자세한 내용은 README 참고
+
 ### PathType 설정
 
 Kubernetes Ingress의 표준 PathType을 지원합니다.
@@ -962,6 +979,7 @@ curl -k https://myapp.example.com
 | `external-backend-service` | `"true"` | 외부 Namespace 백엔드 활성화 |
 | `service-<name>-namespace` | Namespace | 특정 서비스의 Namespace |
 | `loxilb.io/timeout` | 초 (기본 `1800`, 최대 `86400`) | HTTP/HTTPS 규칙의 비활성 타임아웃 |
+| `loxilb.io/forwarded-for` | `"true"` | loxilb가 X-Forwarded-For/Proto/Host 헤더를 씀 |
 
 ### 지원 기능
 
